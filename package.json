@@ -1,0 +1,46 @@
+{
+  "name": "softart-token-saver",
+  "version": "2.0.0",
+  "description": "SoftART Token Saver for OpenCode V2: context pruning, tool/output slimming, shell rewrite + compaction, code navigation, project memory, and a band UI (off / lite / full / ultra) with 5h / 7d / 30d token-usage windows.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "index.js",
+    "lib.js",
+    "optimize.js",
+    "nav.js",
+    "memory.js",
+    "gui",
+    "icons",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/prune.test.js test/optimize.test.js test/nav.test.js test/memory.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "context-pruning",
+    "token-saver",
+    "llm",
+    "agent"
+  ],
+  "author": "SoftArt (https://softart.com.np)",
+  "license": "MIT",
+  "homepage": "https://github.com/prakashtyata/softart-token-saver#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prakashtyata/softart-token-saver.git"
+  },
+  "bugs": {
+    "url": "https://github.com/prakashtyata/softart-token-saver/issues"
+  }
+}
