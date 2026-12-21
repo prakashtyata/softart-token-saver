@@ -176,11 +176,17 @@ export function clearMemory(file, root) {
   return records.length;
 }
 
+const QUERY_STOPWORDS = new Set([
+  "the", "a", "an", "why", "does", "do", "is", "are", "was", "were", "what", "how", "when", "where",
+  "which", "this", "that", "with", "from", "for", "and", "or", "to", "of", "in", "on", "it", "its",
+  "be", "been", "can", "could", "should", "would", "you", "we", "my", "me", "us", "please", "keep",
+]);
+
 function tokenizeQuery(query) {
   return String(query ?? "")
     .toLowerCase()
     .split(/[^a-z0-9_$./-]+/)
-    .filter((token) => token.length >= 2)
+    .filter((token) => token.length >= 2 && !QUERY_STOPWORDS.has(token))
     .slice(0, 12);
 }
 
@@ -281,6 +287,27 @@ export function memoryDigest(records, maxItems = 8, maxChars = 900) {
   const recent = [...records].sort((a, b) => b.ts - a.ts).slice(0, maxItems);
   const lines = ["[SoftART project memory] Durable notes saved for this project (use the memory tool to search/get/add):"];
   for (const record of recent) {
+    const line = `- [${record.kind}] ${oneLine(record.title, 120)} (${record.id})`;
+    if (lines.join("\n").length + line.length + 1 > maxChars) break;
+    lines.push(line);
+  }
+  if (lines.length === 1) return "";
+  return lines.join("\n");
+}
+
+/**
+ * Relevance-gated digest: only records matching the current query text are
+ * injected. With no query keywords, fall back to a short recent digest; with
+ * keywords but no matches, inject nothing (the token saving).
+ */
+export function memoryDigestRelevant(records, query, maxItems = 8, maxChars = 900) {
+  if (!records.length || maxItems <= 0) return "";
+  const words = tokenizeQuery(query);
+  if (!words.length) return memoryDigest(records, Math.min(3, maxItems), maxChars);
+  const hits = searchMemory(records, query, maxItems);
+  if (!hits.length) return "";
+  const lines = ["[SoftART project memory] Notes relevant to the current task (use the memory tool to search/get/add):"];
+  for (const record of hits) {
     const line = `- [${record.kind}] ${oneLine(record.title, 120)} (${record.id})`;
     if (lines.join("\n").length + line.length + 1 > maxChars) break;
     lines.push(line);

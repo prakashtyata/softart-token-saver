@@ -21,7 +21,10 @@ const SKIP_DIRS = new Set([
 const MAX_FILES = 2000;
 const MAX_FILE_BYTES = 160_000;
 const MAX_SYMBOLS_PER_FILE = 80;
+const MAX_EDGES = 20000;
+const MAX_GRAPH_TEXT_CHARS = 32_000_000;
 const DEFAULT_MAX_AGE_MS = 5 * 60 * 1000;
+export const INDEX_VERSION = 3;
 
 const JS_EXT = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte"]);
 const C_EXT = new Set([".c", ".h", ".cc", ".cpp", ".hpp"]);
@@ -243,13 +246,134 @@ function collectSourceFiles(root) {
   return files.sort();
 }
 
-/** Build a fresh symbol index for a workspace root. */
+const CALL_RE = /\b([A-Za-z_$][\w$]*)\s*\(/g;
+
+/** Call sites in a file: `{ name, line }` for `name(` / `.name(` occurrences. */
+export function extractCallSites(text) {
+  const out = [];
+  const seen = new Set();
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    CALL_RE.lastIndex = 0;
+    let match;
+    while ((match = CALL_RE.exec(line)) !== null) {
+      const name = match[1];
+      if (name.length < 2 || CONTROL_WORDS.has(name)) continue;
+      const key = `${i + 1}:${name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ name, line: i + 1 });
+    }
+  }
+  return out;
+}
+
+/** Import specifiers for JS/TS (`from`, `require`, dynamic import) and Python. */
+export function extractImportSpecifiers(text, filePath) {
+  const ext = extname(filePath).toLowerCase();
+  const out = [];
+  if (JS_EXT.has(ext)) {
+    const re = /(?:from\s+|require\(\s*|import\(\s*|import\s+)["']([^"']+)["']/g;
+    let match;
+    while ((match = re.exec(text)) !== null) out.push(match[1]);
+  } else if (ext === ".py") {
+    const re = /^\s*(?:from|import)\s+([\w.]+)/gm;
+    let match;
+    while ((match = re.exec(text)) !== null) out.push(match[1]);
+  }
+  return [...new Set(out)];
+}
+
+function resolveImportTarget(fromRelPath, specifier, fileSet) {
+  if (specifier.startsWith(".")) {
+    const dir = dirname(fromRelPath);
+    const base = toPosix(join(dir, specifier));
+    const candidates = [
+      base,
+      ...[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py"].map((ext) => base + ext),
+      `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.js`, `${base}/index.jsx`, `${base}/__init__.py`,
+    ];
+    for (const candidate of candidates) if (fileSet.has(candidate)) return candidate;
+    return null;
+  }
+  const parts = specifier.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    const candidate = `${parts[0]}/${parts.slice(1).join("/")}.py`;
+    if (fileSet.has(candidate)) return candidate;
+  }
+  return null;
+}
+
+/** Build graph edges (calls + imports) from indexed files and their texts. */
+function buildEdges(files, texts) {
+  const byName = new Map();
+  for (const file of files) {
+    for (const symbol of file.symbols) {
+      const list = byName.get(symbol.name) ?? [];
+      list.push({ path: file.path, line: symbol.line, kind: symbol.kind, name: symbol.name });
+      byName.set(symbol.name, list);
+    }
+  }
+  const fileSet = new Set(files.map((f) => f.path));
+  const edges = [];
+  const seenEdge = new Set();
+  const pushEdge = (edge) => {
+    const key = `${edge.from} ${edge.to} ${edge.kind}`;
+    if (seenEdge.has(key) || edges.length >= MAX_EDGES) return;
+    seenEdge.add(key);
+    edges.push(edge);
+  };
+  for (let fi = 0; fi < files.length; fi++) {
+    const file = files[fi];
+    const text = texts[fi];
+    if (typeof text !== "string") continue;
+    const defsByLine = new Map();
+    for (const sym of file.symbols) {
+      if (!defsByLine.has(sym.line)) defsByLine.set(sym.line, new Set());
+      defsByLine.get(sym.line).add(sym.name);
+    }
+    const callerAt = (line) => {
+      let caller = null;
+      for (const symbol of file.symbols) {
+        if (symbol.line <= line) caller = symbol;
+        else break;
+      }
+      return caller && typeof caller.name === "string" && caller.name.length > 0 ? `${file.path}:${caller.name}` : file.path;
+    };
+    for (const call of extractCallSites(text)) {
+      // Skip the definition occurrence itself, but keep other calls on the
+      // same line (one-liner bodies like `function f() { return g(); }`).
+      if (defsByLine.get(call.line)?.has(call.name)) continue;
+      const defs = (byName.get(call.name) ?? []).filter((d) => typeof d.name === "string" && d.name.length > 0);
+      if (defs.length === 0) continue;
+      const from = callerAt(call.line);
+      const confidence = defs.length === 1 ? "EXTRACTED" : "AMBIGUOUS";
+      for (const def of defs.slice(0, 3)) {
+        const to = `${def.path}:${def.name}`;
+        if (to === from) continue;
+        pushEdge({ from, to, kind: "call", confidence, file: file.path, line: call.line });
+      }
+    }
+    for (const specifier of extractImportSpecifiers(text, file.path)) {
+      const target = resolveImportTarget(file.path, specifier, fileSet);
+      if (target && target !== file.path) {
+        pushEdge({ from: file.path, to: target, kind: "import", confidence: "EXTRACTED", file: file.path, line: 1 });
+      }
+    }
+  }
+  return edges;
+}
+
+/** Build a fresh symbol + graph index for a workspace root. */
 export function buildIndex(root, options = {}) {
   const absRoot = resolve(root);
   const maxFileBytes = options.maxFileBytes ?? MAX_FILE_BYTES;
   const fileList = options.files ?? collectSourceFiles(absRoot);
   const files = [];
+  const texts = [];
   let symbolCount = 0;
+  let textChars = 0;
   for (const file of fileList) {
     let stat;
     try {
@@ -273,8 +397,11 @@ export function buildIndex(root, options = {}) {
       mtimeMs: Math.round(stat.mtimeMs),
       symbols,
     });
+    textChars += text.length;
+    texts.push(textChars <= MAX_GRAPH_TEXT_CHARS ? text : null);
   }
-  return { root: absRoot, builtAt: Date.now(), files, symbolCount };
+  const edges = buildEdges(files, texts);
+  return { version: INDEX_VERSION, root: absRoot, builtAt: Date.now(), files, symbolCount, edges };
 }
 
 /** Load a cached index when it is fresh, otherwise rebuild and persist it. */
@@ -288,6 +415,7 @@ export function loadIndex(root, options = {}) {
       const cached = JSON.parse(readFileSync(cacheFile, "utf8"));
       if (
         cached &&
+        cached.version === INDEX_VERSION &&
         cached.root === absRoot &&
         Array.isArray(cached.files) &&
         typeof cached.builtAt === "number" &&
@@ -337,6 +465,555 @@ function clamp(text, maxChars) {
 }
 
 /** Run a nav query against an index. Returns a compact plain-text report. */
+function graphNodeMap(index) {
+  const nodes = new Map();
+  const ensure = (id) => {
+    if (!nodes.has(id)) {
+      const colon = id.lastIndexOf(":");
+      const isSymbol = colon > 0 && !id.slice(0, colon).includes("://");
+      const path = isSymbol ? id.slice(0, colon) : id;
+      const name = isSymbol ? id.slice(colon + 1) : basename(path);
+      const safeName = name && name !== "undefined" ? name : basename(path);
+      nodes.set(id, { id, label: safeName, name: safeName, path, line: 0, kind: isSymbol ? "symbol" : "file" });
+    }
+    return nodes.get(id);
+  };
+  for (const file of index?.files ?? []) {
+    ensure(file.path);
+    for (const symbol of file.symbols ?? []) {
+      const id = `${file.path}:${symbol.name}`;
+      nodes.set(id, { id, label: symbol.name, name: symbol.name, path: file.path, line: symbol.line, kind: symbol.kind });
+    }
+  }
+  // Drop malformed endpoints (e.g. ":undefined" from a poisoned cache build).
+  const edges = (Array.isArray(index?.edges) ? index.edges : []).filter(
+    (e) =>
+      e &&
+      typeof e.from === "string" &&
+      typeof e.to === "string" &&
+      !e.from.endsWith(":undefined") &&
+      !e.to.endsWith(":undefined"),
+  );
+  for (const edge of edges) {
+    ensure(edge.from);
+    ensure(edge.to);
+  }
+  return { nodes, edges };
+}
+
+function resolveGraphNode(nodes, query) {
+  const q = typeof query === "string" ? query.trim() : "";
+  if (!q) return null;
+  if (nodes.has(q)) return nodes.get(q);
+  const lower = q.toLowerCase();
+  let best = null;
+  let bestScore = 0;
+  for (const node of nodes.values()) {
+    let score = 0;
+    if (node.kind !== "file" && node.name === q) score = 4;
+    else if (node.kind !== "file" && node.name.toLowerCase() === lower) score = 3;
+    else if (node.kind !== "file" && node.name.toLowerCase().startsWith(lower)) score = 2;
+    else if (node.path.toLowerCase().includes(lower)) score = 1;
+    if (score > bestScore) {
+      best = node;
+      bestScore = score;
+      if (score >= 4) break;
+    }
+  }
+  return best;
+}
+
+function graphHubs(nodes, edges, limit = 8) {
+  const degree = new Map();
+  for (const edge of edges) {
+    degree.set(edge.from, (degree.get(edge.from) ?? 0) + 1);
+    degree.set(edge.to, (degree.get(edge.to) ?? 0) + 1);
+  }
+  return [...degree.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([id, deg]) => ({ id, label: nodes.get(id)?.label ?? id, degree: deg }));
+}
+
+/**
+ * Structured graph queries over the nav index: BFS neighborhood (`graph`),
+ * shortest path between two nodes (`path`), and one node's blast radius
+ * (`explain`). Returns text `lines` plus structured data for the GUI.
+ */
+export function graphQuery(index, request = {}) {
+  const action = String(request.action || "graph").toLowerCase();
+  const depth = Math.max(1, Math.min(3, Math.floor(Number(request.depth) || 2)));
+  const { nodes, edges } = graphNodeMap(index);
+  const hubs = graphHubs(nodes, edges);
+  const outEdges = new Map();
+  const inEdges = new Map();
+  for (const edge of edges) {
+    if (!outEdges.has(edge.from)) outEdges.set(edge.from, []);
+    if (!inEdges.has(edge.to)) inEdges.set(edge.to, []);
+    outEdges.get(edge.from).push(edge);
+    inEdges.get(edge.to).push(edge);
+  }
+  const summarize = (edge, otherId) => {
+    const node = nodes.get(otherId);
+    return node
+      ? { ...node, edgeKind: edge.kind, confidence: edge.confidence, file: edge.file, line: edge.line }
+      : null;
+  };
+  const neighborsOf = (id) => {
+    const callers = (inEdges.get(id) ?? []).map((e) => summarize(e, e.from)).filter(Boolean);
+    const callees = (outEdges.get(id) ?? []).map((e) => summarize(e, e.to)).filter(Boolean);
+    return { callers, callees };
+  };
+
+  if (action === "path") {
+    const rawQuery = typeof request.query === "string" ? request.query : "";
+    const parts = rawQuery.split(/\s*->\s*|\s*\|\s*/).map((s) => s.trim()).filter(Boolean);
+    const a = resolveGraphNode(nodes, parts[0] || "");
+    const b = resolveGraphNode(nodes, typeof request.target === "string" && request.target ? request.target : parts[1] || "");
+    if (!a || !b) {
+      const missing = !a ? parts[0] || "(empty)" : request.target || parts[1] || "(empty)";
+      const lines = [`No path: could not resolve "${missing}" to an indexed symbol or file.`];
+      return { action, center: a, found: false, path: [], edges: [], hubs, lines };
+    }
+    const bfs = (directed) => {
+      const prev = new Map([[a.id, null]]);
+      const queue = [a.id];
+      while (queue.length) {
+        const cur = queue.shift();
+        if (cur === b.id) break;
+        const next = directed
+          ? (outEdges.get(cur) ?? []).map((e) => e.to)
+          : [...(outEdges.get(cur) ?? []).map((e) => e.to), ...(inEdges.get(cur) ?? []).map((e) => e.from)];
+        for (const nxt of next) {
+          if (!prev.has(nxt)) {
+            prev.set(nxt, cur);
+            queue.push(nxt);
+          }
+        }
+      }
+      if (!prev.has(b.id)) return null;
+      const ids = [];
+      for (let cur = b.id; cur; cur = prev.get(cur)) ids.unshift(cur);
+      return ids;
+    };
+    const ids = bfs(true) ?? bfs(false);
+    if (!ids) {
+      return { action, center: a, found: false, path: [a.id, b.id], edges: [], hubs, lines: [`No connection found between ${a.label} and ${b.label} in the indexed graph.`] };
+    }
+    const pathEdges = [];
+    for (let i = 0; i + 1 < ids.length; i++) {
+      const edge =
+        (outEdges.get(ids[i]) ?? []).find((e) => e.to === ids[i + 1]) ??
+        (inEdges.get(ids[i + 1]) ?? []).find((e) => e.from === ids[i]) ??
+        (outEdges.get(ids[i + 1]) ?? []).find((e) => e.to === ids[i]) ??
+        null;
+      if (edge) pathEdges.push(edge);
+    }
+    const lines = [`Path ${a.label} → ${b.label} (${ids.length - 1} hop(s)):`];
+    for (let i = 0; i + 1 < ids.length; i++) {
+      const edge = pathEdges[i];
+      const from = nodes.get(ids[i]);
+      const to = nodes.get(ids[i + 1]);
+      lines.push(`  ${from?.label} -> ${to?.label} ${edge ? `${edge.file}:${edge.line} [${edge.confidence}]` : ""}`.trimEnd());
+    }
+    return { action, center: a, found: true, path: ids, edges: pathEdges, hubs, lines };
+  }
+
+  const center =
+    resolveGraphNode(nodes, typeof request.query === "string" ? request.query : "") ??
+    (hubs[0] ? nodes.get(hubs[0].id) : null);
+  if (!center) {
+    return { action, center: null, found: false, nodes: [], edges: [], callers: [], callees: [], hubs, lines: ["No indexed symbols yet — run code_nav with refresh=true to build the graph."] };
+  }
+  const { callers, callees } = neighborsOf(center.id);
+  const visited = new Map([[center.id, { depth: 0, edge: null, parent: null }]]);
+  const queue = [center.id];
+  const bfsEdges = [];
+  while (queue.length) {
+    const cur = queue.shift();
+    const curDepth = visited.get(cur).depth;
+    if (curDepth >= depth) continue;
+    const adjacent = [];
+    for (const e of outEdges.get(cur) ?? []) adjacent.push({ edge: e, next: e.to });
+    for (const e of inEdges.get(cur) ?? []) adjacent.push({ edge: e, next: e.from });
+    for (const { edge, next } of adjacent) {
+      if (visited.has(next)) continue;
+      visited.set(next, { depth: curDepth + 1, edge, parent: cur });
+      bfsEdges.push(edge);
+      queue.push(next);
+      if (visited.size >= 80) break;
+    }
+    if (visited.size >= 80) break;
+  }
+  const nodeList = [...visited.entries()].map(([id, info]) => ({ ...nodes.get(id), depth: info.depth }));
+  const lines = [
+    `Graph around ${center.label} (${center.path}${center.line ? ":" + center.line : ""}) — depth ${depth}: ${visited.size} node(s), ${bfsEdges.length} edge(s)`,
+  ];
+  for (const edge of bfsEdges.slice(0, 60)) {
+    const from = nodes.get(edge.from);
+    const to = nodes.get(edge.to);
+    lines.push(`  ${from?.label} -> ${to?.label} ${edge.file}:${edge.line} [${edge.confidence}]`);
+  }
+  if (action === "explain") {
+    lines.length = 0;
+    lines.push(`Explain: ${center.label} (${center.path}${center.line ? ":" + center.line : ""}, ${center.kind})`);
+    lines.push(`  callers (${callers.length}): ${callers.map((c) => c.label).join(", ") || "none"}`);
+    lines.push(`  callees (${callees.length}): ${callees.map((c) => c.label).join(", ") || "none"}`);
+    lines.push(`  graph degree: ${callers.length + callees.length} direct edge(s)`);
+  }
+  return {
+    action,
+    center,
+    found: true,
+    depth,
+    nodes: nodeList,
+    edges: bfsEdges,
+    callers,
+    callees,
+    hubs,
+    lines,
+    stats: { nodes: visited.size, edges: bfsEdges.length, totalEdges: edges.length, totalNodes: nodes.size },
+  };
+}
+
+/**
+ * Self-contained interactive 3D graph page (Three.js via CDN): orbit/zoom,
+ * drag nodes, hover to highlight neighbors, click to inspect, search to fly
+ * to a node. Data is embedded; the file works offline except the CDN import.
+ */
+export function graphHtml(index, request = {}) {
+  const result = graphQuery(index, { action: "graph", query: request.query ?? "", depth: request.depth ?? 2 });
+  const degree = new Map();
+  for (const node of result.nodes ?? []) degree.set(node.id, 0);
+  for (const edge of result.edges ?? []) {
+    degree.set(edge.from, (degree.get(edge.from) ?? 0) + 1);
+    degree.set(edge.to, (degree.get(edge.to) ?? 0) + 1);
+  }
+  let nodes = (result.nodes ?? []).map((n) => ({ ...n, degree: degree.get(n.id) ?? 0 }));
+  nodes.sort((a, b) => b.degree - a.degree);
+  if (nodes.length > 220) nodes = nodes.slice(0, 220);
+  const keep = new Set(nodes.map((n) => n.id));
+  const indexOf = new Map(nodes.map((n, i) => [n.id, i]));
+  const edges = (result.edges ?? [])
+    .filter((e) => keep.has(e.from) && keep.has(e.to))
+    .slice(0, 900)
+    .map((e) => ({ s: indexOf.get(e.from), t: indexOf.get(e.to), c: e.confidence, k: e.kind }));
+  const data = {
+    centerId: result.center ? result.center.id : null,
+    nodes: nodes.map((n) => ({ id: n.id, label: n.label, path: n.path, line: n.line, kind: n.kind, degree: n.degree })),
+    edges,
+  };
+  let threeJs;
+  try {
+    const code = readFileSync(new URL("./vendor/three.min.js", import.meta.url), "utf8");
+    threeJs = "<script>\n" + code + "\n</script>";
+  } catch {
+    threeJs = '<script src="https://unpkg.com/three@0.147.0/build/three.min.js"></script>';
+  }
+  return GRAPH_HTML_TEMPLATE.replace("__GRAPH_DATA__", () => JSON.stringify(data)).replace("__THREE_INLINE__", () => threeJs);
+}
+
+const GRAPH_HTML_TEMPLATE = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SoftART Code Graph — 3D</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0b12; color: #e5e7eb; font-family: system-ui, sans-serif; }
+  #app { position: fixed; inset: 0; }
+  #hud { position: fixed; top: 12px; left: 12px; z-index: 10; background: rgba(17,16,28,.88); border: 1px solid #2d2d3a; border-radius: 12px; padding: 12px 14px; max-width: 340px; }
+  #hud h1 { font-size: 15px; margin: 0 0 4px; }
+  #hud p { font-size: 12px; color: #9ca3af; margin: 4px 0; line-height: 1.5; }
+  #hud input { width: 100%; box-sizing: border-box; margin-top: 8px; padding: 7px 9px; border-radius: 8px; border: 1px solid #2d2d3a; background: #15141e; color: #e5e7eb; }
+  #hud button { margin-top: 8px; margin-right: 6px; padding: 6px 10px; border-radius: 8px; border: 1px solid #2d2d3a; background: #1c1b27; color: #e5e7eb; cursor: pointer; }
+  #panel { position: fixed; top: 12px; right: 12px; z-index: 10; width: 300px; background: rgba(17,16,28,.92); border: 1px solid #2d2d3a; border-radius: 12px; padding: 12px 14px; font-size: 12px; max-height: calc(100% - 24px); overflow: auto; }
+  #panel h2 { font-size: 14px; margin: 0 0 4px; word-break: break-word; }
+  #panel .sub { color: #9ca3af; margin-bottom: 8px; word-break: break-all; }
+  #panel h3 { font-size: 11px; letter-spacing: .08em; color: #9ca3af; margin: 10px 0 4px; }
+  #panel ul { margin: 0; padding-left: 16px; }
+  #panel li { margin: 2px 0; cursor: pointer; }
+  #panel li:hover { color: #a78bfa; }
+  #tip { position: fixed; z-index: 20; pointer-events: none; background: rgba(17,16,28,.95); border: 1px solid #2d2d3a; border-radius: 8px; padding: 6px 9px; font-size: 12px; display: none; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 5px; margin-right: 5px; }
+  @media (max-width: 760px) {
+    #hud { max-width: calc(100% - 24px); box-sizing: border-box; }
+    #panel { top: auto; bottom: 12px; left: 12px; right: 12px; width: auto; max-height: 36%; }
+  }
+</style>
+__THREE_INLINE__
+</head>
+<body>
+<div id="app"></div>
+<div id="hud">
+  <h1>SoftART Code Graph — 3D</h1>
+  <p>Drag to orbit, scroll to zoom, drag a node to move it, click a node to highlight its connections.</p>
+  <p><span class="dot" style="background:#22c55e"></span>EXTRACTED edge
+     <span class="dot" style="background:#f59e0b"></span>AMBIGUOUS edge</p>
+  <input id="search" type="text" placeholder="Search node name… (Enter to fly)" />
+  <button id="reset" type="button">Reset view</button>
+  <button id="labels" type="button">Toggle labels</button>
+</div>
+<div id="tip"></div>
+<script>
+(function () {
+"use strict";
+var DATA = __GRAPH_DATA__;
+var nodes = DATA.nodes;
+var edges = DATA.edges;
+var byId = {};
+nodes.forEach(function (n, i) { byId[n.id] = i; });
+
+var KIND_COLORS = { "function": 0x7dd3fc, "method": 0xa78bfa, "class": 0xf472b6, "type": 0xfacc15, "file": 0x34d399 };
+function colorFor(kind) { return KIND_COLORS[kind] || 0xe5e7eb; }
+
+var container = document.getElementById("app");
+var scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0b12);
+scene.fog = new THREE.FogExp2(0x0b0b12, 0.0045);
+var camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 2000);
+camera.position.set(55, 42, 75);
+var renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+container.appendChild(renderer.domElement);
+var orbit = { theta: 0.7, phi: 1.05, radius: 95 };
+var target = new THREE.Vector3(0, 0, 0);
+var orbiting = false;
+var lastX = 0;
+var lastY = 0;
+function updateCamera() {
+  var sp = Math.sin(orbit.phi);
+  camera.position.set(
+    target.x + orbit.radius * sp * Math.sin(orbit.theta),
+    target.y + orbit.radius * Math.cos(orbit.phi),
+    target.z + orbit.radius * sp * Math.cos(orbit.theta)
+  );
+  camera.lookAt(target);
+}
+scene.add(new THREE.AmbientLight(0xffffff, 0.85));
+var light = new THREE.PointLight(0xffffff, 0.9, 0, 0);
+light.position.set(60, 80, 60);
+scene.add(light);
+
+// init positions on a sphere
+var pos = [];
+nodes.forEach(function (n, i) {
+  var phi = Math.acos(1 - 2 * (i + 0.5) / Math.max(1, nodes.length));
+  var theta = Math.sqrt(nodes.length * Math.PI) * phi;
+  var r = 34 + (n.degree % 7) * 2;
+  pos.push(new THREE.Vector3(r * Math.sin(phi) * Math.cos(theta), r * Math.sin(phi) * Math.sin(theta), r * Math.cos(phi)));
+});
+var vel = nodes.map(function () { return new THREE.Vector3(); });
+
+// edges (vertex-colored line segments, rebuilt each frame)
+var edgeGeo = new THREE.BufferGeometry();
+var edgePos = new Float32Array(edges.length * 6);
+var edgeCol = new Float32Array(edges.length * 6);
+var cExt = new THREE.Color(0x22c55e);
+var cAmb = new THREE.Color(0xf59e0b);
+edges.forEach(function (e, i) {
+  var c = e.c === "AMBIGUOUS" ? cAmb : cExt;
+  edgeCol.set([c.r, c.g, c.b, c.r, c.g, c.b], i * 6);
+});
+edgeGeo.setAttribute("position", new THREE.BufferAttribute(edgePos, 3));
+edgeGeo.setAttribute("color", new THREE.BufferAttribute(edgeCol, 3));
+var edgeLines = new THREE.LineSegments(edgeGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.55 }));
+scene.add(edgeLines);
+var hlGeo = new THREE.BufferGeometry();
+var hlPos = new Float32Array(edges.length * 6);
+hlGeo.setAttribute("position", new THREE.BufferAttribute(hlPos, 3));
+var hlLines = new THREE.LineSegments(hlGeo, new THREE.LineBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.95 }));
+hlLines.frustumCulled = false;
+scene.add(hlLines);
+
+// nodes
+var sphereGeo = new THREE.SphereGeometry(1, 20, 14);
+var meshes = nodes.map(function (n, i) {
+  var size = 0.55 + Math.sqrt(n.degree || 0) * 0.34;
+  var mesh = new THREE.Mesh(sphereGeo, new THREE.MeshStandardMaterial({ color: colorFor(n.kind), roughness: 0.35, metalness: 0.1 }));
+  mesh.scale.setScalar(size);
+  mesh.position.copy(pos[i]);
+  mesh.userData.index = i;
+  scene.add(mesh);
+  return mesh;
+});
+
+// text sprites for well-connected nodes
+function makeLabel(text) {
+  var canvas = document.createElement("canvas");
+  canvas.width = 512; canvas.height = 96;
+  var ctx = canvas.getContext("2d");
+  ctx.font = "600 40px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.shadowColor = "rgba(0,0,0,0.9)"; ctx.shadowBlur = 8;
+  ctx.fillStyle = "#f3f4f6";
+  ctx.fillText(text.slice(0, 34), 256, 60);
+  var tex = new THREE.CanvasTexture(canvas);
+  var sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }));
+  sprite.scale.set(11, 2.06, 1);
+  return sprite;
+}
+var labelGroup = new THREE.Group();
+scene.add(labelGroup);
+var labels = nodes.map(function (n, i) {
+  if ((n.degree || 0) < 5 && n.id !== DATA.centerId) return null;
+  var s = makeLabel(n.label);
+  labelGroup.add(s);
+  return s;
+});
+
+// adjacency
+var adj = nodes.map(function () { return []; });
+edges.forEach(function (e) { adj[e.s].push(e.t); adj[e.t].push(e.s); });
+
+var tip = document.getElementById("tip");
+var selected = -1;
+function select(i) {
+  selected = i;
+}
+
+
+var raycaster = new THREE.Raycaster();
+var pointer = new THREE.Vector2();
+var hovered = -1;
+var dragging = -1;
+var dragPlane = new THREE.Plane();
+var dragPoint = new THREE.Vector3();
+function pick(ev) {
+  pointer.x = (ev.clientX / innerWidth) * 2 - 1;
+  pointer.y = -(ev.clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  var hits = raycaster.intersectObjects(meshes);
+  return hits.length ? hits[0].object.userData.index : -1;
+}
+renderer.domElement.addEventListener("pointermove", function (ev) {
+  if (dragging >= 0) {
+    raycaster.ray.intersectPlane(dragPlane, dragPoint);
+    if (dragPoint) pos[dragging].copy(dragPoint);
+    return;
+  }
+  if (orbiting) {
+    orbit.theta -= (ev.clientX - lastX) * 0.005;
+    orbit.phi = Math.max(0.15, Math.min(Math.PI - 0.15, orbit.phi - (ev.clientY - lastY) * 0.005));
+    lastX = ev.clientX;
+    lastY = ev.clientY;
+    return;
+  }
+  var i = pick(ev);
+  hovered = i;
+  if (i >= 0) {
+    var n = nodes[i];
+    tip.style.display = "block";
+    tip.style.left = (ev.clientX + 12) + "px";
+    tip.style.top = (ev.clientY + 12) + "px";
+    tip.textContent = n.label + " — " + n.path + ":" + n.line;
+    renderer.domElement.style.cursor = "pointer";
+  } else {
+    tip.style.display = "none";
+    renderer.domElement.style.cursor = "";
+  }
+});
+renderer.domElement.addEventListener("pointerdown", function (ev) {
+  var i = pick(ev);
+  if (i >= 0) {
+    dragging = i;
+    var normal = new THREE.Vector3();
+    camera.getWorldDirection(normal);
+    dragPlane.setFromNormalAndCoplanarPoint(normal, pos[i]);
+    select(i);
+  } else {
+    orbiting = true;
+    lastX = ev.clientX;
+    lastY = ev.clientY;
+  }
+});
+renderer.domElement.addEventListener("wheel", function (ev) {
+  ev.preventDefault();
+  orbit.radius = Math.max(18, Math.min(280, orbit.radius * Math.exp(ev.deltaY * 0.001)));
+}, { passive: false });
+addEventListener("pointerup", function () { dragging = -1; orbiting = false; });
+renderer.domElement.addEventListener("click", function (ev) {
+  var i = pick(ev);
+  if (i >= 0) select(i);
+});
+document.getElementById("search").addEventListener("keydown", function (ev) {
+  if (ev.key !== "Enter") return;
+  var q = ev.target.value.toLowerCase();
+  var found = nodes.findIndex(function (n) { return n.label.toLowerCase().includes(q) || n.id.toLowerCase().includes(q); });
+  if (found >= 0) { select(found); target.copy(pos[found]); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  orbit.theta = 0.7; orbit.phi = 1.05; orbit.radius = 95; target.set(0, 0, 0);
+});
+document.getElementById("labels").addEventListener("click", function () { labelGroup.visible = !labelGroup.visible; });
+if (DATA.centerId && byId[DATA.centerId] !== undefined) select(byId[DATA.centerId]);
+
+addEventListener("resize", function () {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+var tmp = new THREE.Vector3();
+function stepPhysics() {
+  var i; var j; var d; var f;
+  for (i = 0; i < nodes.length; i++) {
+    for (j = i + 1; j < nodes.length; j++) {
+      tmp.subVectors(pos[i], pos[j]);
+      var distSq = Math.max(4, tmp.lengthSq());
+      var force = Math.min(0.6, 260 / distSq);
+      tmp.normalize().multiplyScalar(force * 0.14);
+      vel[i].add(tmp); vel[j].sub(tmp);
+    }
+  }
+  edges.forEach(function (e) {
+    tmp.subVectors(pos[e.t], pos[e.s]);
+    var len = Math.max(0.001, tmp.length());
+    var diff = (len - 15) * 0.012;
+    tmp.normalize().multiplyScalar(diff);
+    vel[e.s].add(tmp); vel[e.t].sub(tmp);
+  });
+  for (i = 0; i < nodes.length; i++) {
+    vel[i].multiplyScalar(0.82);
+    vel[i].add(tmp.copy(pos[i]).multiplyScalar(-0.0015));
+    if (i !== dragging) pos[i].add(vel[i]);
+  }
+}
+function syncMeshes() {
+  var hlCount = 0;
+  for (var i = 0; i < nodes.length; i++) {
+    meshes[i].position.copy(pos[i]);
+    var s = meshes[i].scale.x;
+    var target = (0.55 + Math.sqrt(nodes[i].degree || 0) * 0.34) * (i === selected || i === hovered ? 1.5 : 1);
+    meshes[i].scale.setScalar(s + (target - s) * 0.2);
+    if (labels[i]) labels[i].position.copy(pos[i]).y += meshes[i].scale.x + 1.6;
+  }
+  edges.forEach(function (e, k) {
+    edgePos.set([pos[e.s].x, pos[e.s].y, pos[e.s].z, pos[e.t].x, pos[e.t].y, pos[e.t].z], k * 6);
+    if (selected >= 0 && (e.s === selected || e.t === selected)) {
+      hlPos.set([pos[e.s].x, pos[e.s].y, pos[e.s].z, pos[e.t].x, pos[e.t].y, pos[e.t].z], hlCount * 6);
+      hlCount++;
+    }
+  });
+  hlGeo.setDrawRange(0, hlCount * 2);
+  edgeGeo.attributes.position.needsUpdate = true;
+  hlGeo.attributes.position.needsUpdate = true;
+}
+function animate() {
+  requestAnimationFrame(animate);
+  stepPhysics();
+  syncMeshes();
+  updateCamera();
+  renderer.render(scene, camera);
+}
+animate();
+})();
+</script>
+</body>
+</html>
+`;
+
 export function queryIndex(index, request = {}) {
   const action = String(request.action || "symbol").toLowerCase();
   const query = typeof request.query === "string" ? request.query.trim() : "";
@@ -346,10 +1023,16 @@ export function queryIndex(index, request = {}) {
 
   if (action === "stats") {
     const symbolCount = files.reduce((sum, file) => sum + file.symbols.length, 0);
+    const edgeCount = Array.isArray(index.edges) ? index.edges.length : 0;
     return clamp(
-      `Indexed ${files.length} source file(s), ${symbolCount} symbol(s) under ${index.root}\nBuilt at ${new Date(index.builtAt).toISOString()}`,
+      `Indexed ${files.length} source file(s), ${symbolCount} symbol(s), ${edgeCount} graph edge(s) under ${index.root}\nBuilt at ${new Date(index.builtAt).toISOString()}${edgeCount ? "" : "\n(Re-run with refresh=true to build graph edges.)"}`,
       maxChars,
     );
+  }
+
+  if (action === "graph" || action === "path" || action === "explain") {
+    const result = graphQuery(index, { ...request, action });
+    return clamp(result.lines.join("\n"), maxChars);
   }
 
   if (action === "outline" || action === "file") {
@@ -414,7 +1097,7 @@ export function queryIndex(index, request = {}) {
     return clamp(hits.join("\n"), maxChars);
   }
 
-  return `Unknown nav action "${action}". Use stats, outline, symbol, or refs.`;
+  return `Unknown nav action "${action}". Use stats, outline, symbol, refs, graph, path, or explain.`;
 }
 
 /** Default cache file path for a workspace under dataDir. */

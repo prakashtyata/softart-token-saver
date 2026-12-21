@@ -67,6 +67,114 @@ export function compactReadOutput(text, directory) {
   return { changed: true, text: next, originalChars, savedChars: originalChars - next.length };
 }
 
+/** Parse a `Read file <path>, lines A-B` result into path/range/body (footer stripped). */
+export function parseReadOutput(text) {
+  if (typeof text !== "string") return null;
+  const match = /^Read file (.+?), lines (\d+)-(\d+)\r?\n/.exec(text);
+  if (!match) return null;
+  let body = text.slice(match[0].length);
+  body = body.replace(/\r?\n(?:\r?\n)?\(End of file - total \d+ lines\)\s*$/, "\n").replace(/\r\n/g, "\n");
+  return { path: match[1], start: Number(match[2]), end: Number(match[3]), body };
+}
+
+/**
+ * Diff a repeated read against the previous read of the same path+range.
+ * Returns an unchanged placeholder or a compact +/- diff, or null when the
+ * inputs are not comparable / the diff would not be shorter than the read.
+ */
+export function buildDiffReadResult(previousText, currentText) {
+  const prev = parseReadOutput(previousText);
+  const cur = parseReadOutput(currentText);
+  if (!prev || !cur) return null;
+  if (prev.path !== cur.path || prev.start !== cur.start || prev.end !== cur.end) return null;
+  const label = `${cur.path}:${cur.start}-${cur.end}`;
+  if (prev.body === cur.body) {
+    const text = `[token-saver] Unchanged since last read of ${label}; identical content is already in context above. Re-run the read if you need it verbatim again.`;
+    return { changed: text.length < currentText.length, kind: "unchanged", text, addedLines: 0, removedLines: 0, savedChars: Math.max(0, currentText.length - text.length) };
+  }
+  const prevLines = prev.body.split("\n");
+  const curLines = cur.body.split("\n");
+  let prefix = 0;
+  while (prefix < prevLines.length && prefix < curLines.length && prevLines[prefix] === curLines[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < prevLines.length - prefix &&
+    suffix < curLines.length - prefix &&
+    prevLines[prevLines.length - 1 - suffix] === curLines[curLines.length - 1 - suffix]
+  ) suffix++;
+  const removed = prevLines.slice(prefix, prevLines.length - suffix);
+  const added = curLines.slice(prefix, curLines.length - suffix);
+  const MAX_DIFF_LINES = 80;
+  const diffLines = [];
+  for (const line of removed) diffLines.push(`- ${line}`);
+  for (const line of added) diffLines.push(`+ ${line}`);
+  const omitted = Math.max(0, diffLines.length - MAX_DIFF_LINES);
+  const shown = diffLines.slice(0, MAX_DIFF_LINES);
+  if (omitted > 0) shown.push(`[... token-saver: ${omitted} more changed line(s) omitted; re-run the read for full content ...]`);
+  const text = [
+    `[token-saver] ${label} changed since last read (-${removed.length} +${added.length} lines); showing only the diff:`,
+    ...shown,
+  ].join("\n");
+  if (text.length >= currentText.length) {
+    return { changed: false, kind: "changed", text: currentText, addedLines: added.length, removedLines: removed.length, savedChars: 0 };
+  }
+  return { changed: true, kind: "changed", text, addedLines: added.length, removedLines: removed.length, savedChars: currentText.length - text.length };
+}
+
+/**
+ * Generic compaction for tool results not covered by read/edit/shell:
+ * minify JSON when the whole output parses as JSON; otherwise collapse runs
+ * of >=3 identical consecutive lines and cap very long outputs head+tail.
+ */
+export function compactGenericOutput(text) {
+  if (typeof text !== "string" || text.length === 0) {
+    return { changed: false, text, originalChars: 0, savedChars: 0 };
+  }
+  const originalChars = text.length;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const minified = JSON.stringify(JSON.parse(trimmed));
+      if (minified && minified.length < originalChars) {
+        return { changed: true, text: minified, originalChars, savedChars: originalChars - minified.length };
+      }
+      return { changed: false, text, originalChars, savedChars: 0 };
+    } catch {
+      // Not actually JSON — fall through to line-based compaction.
+    }
+  }
+  const lines = text.split("\n");
+  const collapsed = [];
+  let runLine = null;
+  let runCount = 0;
+  const flush = () => {
+    if (runLine === null) return;
+    collapsed.push(runCount >= 3 ? `${runLine} (×${runCount})` : runLine);
+    if (runCount === 2) collapsed.push(runLine);
+    runLine = null;
+    runCount = 0;
+  };
+  for (const line of lines) {
+    if (line === runLine) runCount++;
+    else {
+      flush();
+      runLine = line;
+      runCount = 1;
+    }
+  }
+  flush();
+  let out = collapsed.join("\n");
+  const MAX_LINES = 400;
+  const outLines = out.split("\n");
+  if (outLines.length > MAX_LINES) {
+    const head = outLines.slice(0, 300);
+    const tail = outLines.slice(-80);
+    out = [...head, `[... token-saver: ${outLines.length - head.length - tail.length} middle lines omitted; re-run narrower for full output ...]`, ...tail].join("\n");
+  }
+  if (out.length >= originalChars) return { changed: false, text, originalChars, savedChars: 0 };
+  return { changed: true, text: out, originalChars, savedChars: originalChars - out.length };
+}
+
 export function compactEditOutput(text) {
   if (typeof text !== "string" || text.length === 0) {
     return { changed: false, text, originalChars: 0, savedChars: 0 };
@@ -702,6 +810,27 @@ function capOutput(text, maxLines, maxChars) {
   return { text: result, truncated: true, omittedLines: Math.max(0, total - headCount - tailCount) };
 }
 
+const FAILURE_SUMMARY_RE = /(\d+\s+(passed|failed|skipped|errors?)|\bTest Files\b|\bTests\b.*\b(passed|failed)\b|AssertionError|Traceback \(most recent call last\))/i;
+
+/** Keep failure/error/summary lines (plus a little context), collapse repeats. */
+function failureOnlyFilter(text) {
+  const lines = text.split("\n");
+  const total = lines.length;
+  const kept = [];
+  for (let i = 0; i < total; i++) {
+    const line = lines[i];
+    const keep = i < 2 || i >= total - 4 || IMPORTANT_LINE_RE.test(line) || FAILURE_SUMMARY_RE.test(line);
+    if (!keep) continue;
+    const last = kept[kept.length - 1];
+    if (last && last.line === line) last.count++;
+    else kept.push({ line, count: 1 });
+  }
+  const body = kept.map((entry) => (entry.count > 1 ? `${entry.line} (×${entry.count})` : entry.line)).join("\n");
+  const omitted = total - kept.reduce((sum, entry) => sum + entry.count, 0);
+  if (omitted <= 0) return text;
+  return `${body}\n[token-saver] failure-only filter: kept ${kept.length} of ${total} lines (${omitted} passed/noise lines omitted)`;
+}
+
 /**
  * Compact a shell tool result. Family-specific compactors run first, then a
  * noise-preserving line/char cap is applied. Returns the original text
@@ -750,6 +879,14 @@ export function compactShellOutput(command, rawText, options = {}) {
   }
   const capped = capOutput(text, maxLines, maxChars);
   text = capped.text;
+
+  if (options.failureOnly === true && text.split("\n").length > 40) {
+    const filtered = failureOnlyFilter(text);
+    if (filtered.length < text.length) {
+      text = filtered;
+      usedFamily = usedFamily || "failure-only";
+    }
+  }
 
   // Normalise the final output to LF; only accept a real reduction.
   if (text.length >= originalChars) {

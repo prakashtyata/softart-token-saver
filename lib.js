@@ -18,10 +18,12 @@ export const PRESET_NAMES = Object.freeze(["off", "lite", "full", "ultra"]);
 export const OPTIMIZER_KINDS = Object.freeze([
   "toolDescriptions",
   "readCompact",
+  "diffRead",
   "editCompact",
   "editRange",
   "shellRewrite",
   "shellCompact",
+  "genericCompact",
   "nav",
   "memory",
 ]);
@@ -51,6 +53,15 @@ export const DEFAULT_CONFIG = Object.freeze({
     "find",
     "codesearch",
   ]),
+  // Path patterns whose tool outputs are pruned hardest (any turn, budget-style).
+  excludedPaths: Object.freeze([]),
+  // Keep the stable system prefix byte-identical for prompt caching: dedupe
+  // identical system parts and keep volatile SoftART parts at the end.
+  cacheStablePrefix: true,
+  // Automatically step the effective preset up/down with context pressure.
+  autoPreset: Object.freeze({ enabled: false }),
+  // 30-day spend guardrail in USD (0 = off): the band toasts when crossed.
+  guardrailMonthlyUsd: 0,
   strategies: Object.freeze({
     dedupe: Object.freeze({ enabled: true }),
     supersededReads: Object.freeze({ enabled: true }),
@@ -63,16 +74,19 @@ export const DEFAULT_CONFIG = Object.freeze({
     compactReads: true,
     compactEdits: true,
     editLineRanges: true,
+    diffReads: true,
+    genericCompact: true,
   }),
   shellFilter: Object.freeze({
     enabled: true,
     rewriteCommands: true,
     compactOutput: true,
+    failureOnly: false,
     maxLines: 240,
     maxChars: 18000,
   }),
   nav: Object.freeze({ enabled: true }),
-  memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 8 }),
+  memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 8, relevanceGate: true }),
 });
 
 // Mode presets shown in the band (off / lite / full / ultra). Explicit options
@@ -93,16 +107,21 @@ export const PRESETS = Object.freeze({
       compactReads: false,
       compactEdits: false,
       editLineRanges: false,
+      diffReads: false,
+      genericCompact: false,
     }),
     shellFilter: Object.freeze({
       enabled: false,
       rewriteCommands: false,
       compactOutput: false,
+      failureOnly: false,
       maxLines: 240,
       maxChars: 18000,
     }),
     nav: Object.freeze({ enabled: false }),
-    memory: Object.freeze({ enabled: false, injectDigest: false, maxDigestItems: 8 }),
+    memory: Object.freeze({ enabled: false, injectDigest: false, maxDigestItems: 8, relevanceGate: false }),
+    cacheStablePrefix: false,
+    autoPreset: Object.freeze({ enabled: false }),
   }),
   lite: Object.freeze({
     enabled: true,
@@ -119,17 +138,22 @@ export const PRESETS = Object.freeze({
       compactReads: true,
       compactEdits: true,
       editLineRanges: false,
+      diffReads: false,
+      genericCompact: false,
     }),
     // Conservative: rewrite noisy shell commands before they run, never compact output.
     shellFilter: Object.freeze({
       enabled: true,
       rewriteCommands: true,
       compactOutput: false,
+      failureOnly: false,
       maxLines: 240,
       maxChars: 18000,
     }),
     nav: Object.freeze({ enabled: false }),
-    memory: Object.freeze({ enabled: true, injectDigest: false, maxDigestItems: 6 }),
+    memory: Object.freeze({ enabled: true, injectDigest: false, maxDigestItems: 6, relevanceGate: false }),
+    cacheStablePrefix: false,
+    autoPreset: Object.freeze({ enabled: false }),
   }),
   full: Object.freeze({
     enabled: true,
@@ -146,16 +170,21 @@ export const PRESETS = Object.freeze({
       compactReads: true,
       compactEdits: true,
       editLineRanges: true,
+      diffReads: true,
+      genericCompact: true,
     }),
     shellFilter: Object.freeze({
       enabled: true,
       rewriteCommands: true,
       compactOutput: true,
+      failureOnly: false,
       maxLines: 240,
       maxChars: 18000,
     }),
     nav: Object.freeze({ enabled: true }),
-    memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 8 }),
+    memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 8, relevanceGate: true }),
+    cacheStablePrefix: true,
+    autoPreset: Object.freeze({ enabled: false }),
   }),
   ultra: Object.freeze({
     enabled: true,
@@ -172,16 +201,21 @@ export const PRESETS = Object.freeze({
       compactReads: true,
       compactEdits: true,
       editLineRanges: true,
+      diffReads: true,
+      genericCompact: true,
     }),
     shellFilter: Object.freeze({
       enabled: true,
       rewriteCommands: true,
       compactOutput: true,
+      failureOnly: true,
       maxLines: 120,
       maxChars: 8000,
     }),
     nav: Object.freeze({ enabled: true }),
-    memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 12 }),
+    memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 12, relevanceGate: true }),
+    cacheStablePrefix: true,
+    autoPreset: Object.freeze({ enabled: false }),
   }),
 });
 
@@ -282,6 +316,10 @@ export function resolveConfig(raw, warn = () => {}) {
     "shellFilter",
     "nav",
     "memory",
+    "excludedPaths",
+    "cacheStablePrefix",
+    "autoPreset",
+    "guardrailMonthlyUsd",
   ]);
   for (const key of Object.keys(input)) {
     if (!known.has(key)) warn(`options.${key} is not a recognized option and was ignored`);
@@ -330,6 +368,14 @@ export function resolveConfig(raw, warn = () => {}) {
       input.readOnlyTools,
       DEFAULT_CONFIG.readOnlyTools,
       "readOnlyTools",
+      warn,
+    ),
+    excludedPaths: readStringArray(input.excludedPaths, [], "excludedPaths", warn),
+    guardrailMonthlyUsd: readInt(input.guardrailMonthlyUsd, 0, "guardrailMonthlyUsd", 0, warn),
+    cacheStablePrefix: readBool(
+      input.cacheStablePrefix,
+      base.cacheStablePrefix ?? false,
+      "cacheStablePrefix",
       warn,
     ),
     strategies: {},
@@ -425,6 +471,8 @@ export function resolveConfig(raw, warn = () => {}) {
         "slim.editLineRanges",
         warn,
       ),
+      diffReads: readBool(source.diffReads, base.slim.diffReads ?? false, "slim.diffReads", warn),
+      genericCompact: readBool(source.genericCompact, base.slim.genericCompact ?? false, "slim.genericCompact", warn),
     };
   }
 
@@ -450,6 +498,12 @@ export function resolveConfig(raw, warn = () => {}) {
         source.compactOutput,
         base.shellFilter.compactOutput,
         "shellFilter.compactOutput",
+        warn,
+      ),
+      failureOnly: readBool(
+        source.failureOnly,
+        base.shellFilter.failureOnly ?? false,
+        "shellFilter.failureOnly",
         warn,
       ),
       maxLines: readInt(source.maxLines, base.shellFilter.maxLines, "shellFilter.maxLines", 20, warn),
@@ -493,6 +547,26 @@ export function resolveConfig(raw, warn = () => {}) {
         0,
         warn,
       ),
+      relevanceGate: readBool(
+        source.relevanceGate,
+        base.memory.relevanceGate ?? false,
+        "memory.relevanceGate",
+        warn,
+      ),
+    };
+  }
+
+  // --- autoPreset -----------------------------------------------------------
+  {
+    let source = {};
+    const value = input.autoPreset;
+    if (value === undefined) source = {};
+    else if (typeof value === "boolean") source = { enabled: value };
+    else if (isObject(value)) source = value;
+    else warn("autoPreset must be an object or boolean; using the preset's settings");
+    warnUnknownKeys(source, base.autoPreset ?? { enabled: false }, "autoPreset", warn);
+    config.autoPreset = {
+      enabled: readBool(source.enabled, base.autoPreset?.enabled ?? false, "autoPreset.enabled", warn),
     };
   }
 
@@ -583,6 +657,22 @@ function matchesCompiledPath(paths, compiled) {
 
 export function estimateTokens(text) {
   return typeof text === "string" && text.length > 0 ? Math.ceil(text.length / 4) : 0;
+}
+
+/** Cheap stable hash (FNV-1a) — identifies one output across dispatches. */
+function hashText(text) {
+  let hash = 0x811c9dc5;
+  const str = typeof text === "string" ? text : "";
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/** Identity of one transcript output across repeated dispatches (unique counting). */
+function entryKey(entry) {
+  return `${entry.signature ?? entry.qualifiedName ?? ""}\u0000${entry.turn ?? 0}\u0000${hashText(entry.outputText)}`;
 }
 
 function stringifyValue(value) {
@@ -831,6 +921,11 @@ export function pruneTranscript(messages, config) {
       rawTokens: 0,
       finalTokens: 0,
       savedTokens: 0,
+      missedTokens: 0,
+      pruneEvents: [],
+      missedEvents: [],
+      preview: [],
+      excludedCount: 0,
       prunedCount: 0,
       byReason: emptyByReason(),
       byReasonTokens: emptyByReason(),
@@ -849,6 +944,10 @@ export function pruneTranscript(messages, config) {
     regex: pathGlobToRegExp(pattern),
     relative: isRelativePathPattern(pattern),
   }));
+  const excludedPathCompiled = (Array.isArray(config.excludedPaths) ? config.excludedPaths : []).map((pattern) => ({
+    regex: pathGlobToRegExp(pattern),
+    relative: isRelativePathPattern(pattern),
+  }));
   const readOnlyRes = config.readOnlyTools.map(toolGlobToRegExp);
 
   for (const entry of entries) {
@@ -861,6 +960,8 @@ export function pruneTranscript(messages, config) {
       entry.outputText.startsWith(PLACEHOLDER_PREFIX) || entry.outputText.startsWith(LEGACY_PLACEHOLDER_PREFIX);
     const paths = [];
     collectPaths(entry.input, paths);
+    entry.paths = paths;
+    entry.excluded = excludedPathCompiled.length > 0 && matchesCompiledPath(paths, excludedPathCompiled);
     entry.label = inputHint(entry.input)
       ? `${entry.qualifiedName}(${inputHint(entry.input)})`
       : entry.qualifiedName || "tool";
@@ -925,7 +1026,9 @@ export function pruneTranscript(messages, config) {
     for (const entry of entries) {
       if (!entry.autoCandidate || !entry.readOnly) continue;
       const previous = latestBySignature.get(entry.signature);
-      if (previous) mark(previous, "supersededReads");
+      // A diff/unchanged placeholder as the newest result relies on the older
+      // full copy staying in context, so never supersede into a placeholder.
+      if (previous && !entry.isPrunedPlaceholder) mark(previous, "supersededReads");
       latestBySignature.set(entry.signature, entry);
     }
   }
@@ -967,6 +1070,12 @@ export function pruneTranscript(messages, config) {
     }
   }
 
+  // 4b) Exclude rules: outputs under user-excluded paths are pruned hardest,
+  // regardless of turn age (still subject to the minimum-savings threshold).
+  for (const entry of entries) {
+    if (entry.candidate && entry.excluded && !entry.reason) mark(entry, "budget");
+  }
+
   const marked = entries.filter((entry) => entry.reason);
   const savedTokens = marked.reduce((sum, entry) => sum + entry.netSaved, 0);
   const finalTokens = rawTokens - savedTokens;
@@ -977,11 +1086,38 @@ export function pruneTranscript(messages, config) {
     byReasonTokens[entry.reason] += entry.netSaved;
   }
 
+  // Tokens a stricter preset (ultra: budget/purge after 1 turn) would likely
+  // prune from this dispatch — the basis for the Review "what-if" forecast.
+  const missedEntries = entries.filter((entry) => entry.candidate && !entry.reason && currentTurn - entry.turn >= 1);
+  const missedTokens = missedEntries.reduce((sum, entry) => sum + Math.max(0, entry.originalTokens - 30), 0);
+  // Per-output events so session stats can count each output exactly once,
+  // however many dispatches it survives in (see recordDispatch).
+  const pruneEvents = marked.map((entry) => ({
+    key: entryKey(entry),
+    reason: entry.reason,
+    tokens: entry.netSaved,
+    excluded: entry.excluded === true,
+  }));
+  const missedEvents = missedEntries.map((entry) => ({
+    key: entryKey(entry),
+    tokens: Math.max(0, entry.originalTokens - 30),
+  }));
+
   result.stats = {
     toolResults: entries.length,
     rawTokens,
     finalTokens,
     savedTokens,
+    missedTokens,
+    pruneEvents,
+    missedEvents,
+    preview: marked.slice(0, 20).map((entry) => ({
+      label: entry.label,
+      reason: entry.reason,
+      beforeTokens: entry.originalTokens,
+      afterTokens: entry.placeholderTokens,
+    })),
+    excludedCount: marked.filter((entry) => entry.excluded).length,
     prunedCount: marked.length,
     byReason,
     byReasonTokens,
@@ -1041,6 +1177,15 @@ export function createSessionStats(now = Date.now()) {
     byReasonTokens: emptyByReason(),
     optimizer: createOptimizerStats(),
     turns: 0,
+    missedTokens: 0,
+    prunedOnce: {},
+    missedOnce: {},
+    lastPreview: [],
+    overridePreset: null,
+    memoryGate: { at: null, injected: 0, total: 0, relevant: false },
+    cacheDedupedParts: 0,
+    autoSwitches: 0,
+    autoLast: null,
     last: null,
   };
 }
@@ -1063,8 +1208,38 @@ export function recordOptimization(stats, kind, savedTokens = 0) {
 
 export function recordDispatch(stats, dispatchStats, now = Date.now()) {
   stats.dispatches++;
+  stats.lastPreview = Array.isArray(dispatchStats.preview) ? dispatchStats.preview : [];
+  if (!stats.prunedOnce) stats.prunedOnce = {};
+  if (!stats.missedOnce) stats.missedOnce = {};
+  // Unique counting: an output pruned in this dispatch stays pruned in every
+  // later dispatch, but its savings are counted only the first time — so the
+  // session totals reflect unique outputs, not per-request recounts.
+  if (Array.isArray(dispatchStats.missedEvents)) {
+    for (const ev of dispatchStats.missedEvents) {
+      if (ev && ev.key && !stats.missedOnce[ev.key]) {
+        stats.missedOnce[ev.key] = 1;
+        stats.missedTokens = (stats.missedTokens ?? 0) + Math.max(0, Math.round(ev.tokens) || 0);
+      }
+    }
+  } else if (Number.isFinite(dispatchStats.missedTokens)) {
+    stats.missedTokens = (stats.missedTokens ?? 0) + Math.max(0, Math.round(dispatchStats.missedTokens));
+  }
   if (dispatchStats.prunedCount > 0) {
     stats.modifiedDispatches++;
+  }
+  if (Array.isArray(dispatchStats.pruneEvents)) {
+    for (const ev of dispatchStats.pruneEvents) {
+      if (!ev || !ev.key || stats.prunedOnce[ev.key]) continue;
+      stats.prunedOnce[ev.key] = 1;
+      stats.prunedOutputs += 1;
+      stats.tokensSaved += Math.max(0, Math.round(ev.tokens) || 0);
+      if (Object.prototype.hasOwnProperty.call(stats.byReason, ev.reason)) {
+        stats.byReason[ev.reason] += 1;
+        stats.byReasonTokens[ev.reason] += Math.max(0, Math.round(ev.tokens) || 0);
+      }
+    }
+  } else if (dispatchStats.prunedCount > 0) {
+    // Fallback for dispatch stats built without per-output events.
     stats.prunedOutputs += dispatchStats.prunedCount;
     stats.tokensSaved += dispatchStats.savedTokens;
     for (const key of Object.keys(emptyByReason())) {
@@ -1099,10 +1274,12 @@ const REASON_LABELS = {
 const OPTIMIZER_LABELS = {
   toolDescriptions: "slim schemas",
   readCompact: "compact reads",
+  diffRead: "diff re-reads",
   editCompact: "compact edits",
   editRange: "edit line ranges",
   shellRewrite: "shell rewrites",
   shellCompact: "shell compaction",
+  genericCompact: "generic compaction",
   nav: "code nav",
   memory: "memory",
 };
@@ -1141,7 +1318,7 @@ export function formatStats(stats, config) {
     }
   }
   lines.push(
-    `Since server start: ${stats.dispatches} request(s) observed, ${stats.modifiedDispatches} modified, ${stats.prunedOutputs} output(s) replaced, ~${stats.tokensSaved} tokens kept out of requests.`,
+    `Since server start: ${stats.dispatches} request(s) observed, ${stats.modifiedDispatches} modified, ${stats.prunedOutputs} unique output(s) replaced, ~${stats.tokensSaved} tokens kept out of requests.`,
   );
   const reasons = describeReasons(stats.byReason);
   if (reasons) lines.push(`  by strategy: ${reasons}`);
@@ -1167,6 +1344,13 @@ export function statsSummary(stats) {
     byReason: { ...stats.byReason },
     byReasonTokens: { ...(stats.byReasonTokens ?? emptyByReason()) },
     optimizer: { ...(stats.optimizer ?? createOptimizerStats()) },
+    missedTokens: stats.missedTokens ?? 0,
+    lastPreview: Array.isArray(stats.lastPreview) ? [...stats.lastPreview] : [],
+    overridePreset: stats.overridePreset ?? null,
+    memoryGate: { ...(stats.memoryGate ?? {}) },
+    cacheDedupedParts: stats.cacheDedupedParts ?? 0,
+    autoSwitches: stats.autoSwitches ?? 0,
+    autoLast: stats.autoLast ? { ...stats.autoLast } : null,
     last: {
       ...stats.last,
       byReason: { ...stats.last.byReason },

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildIndex, extractSymbols, loadIndex, navCacheFile, queryIndex } from "../nav.js";
+import { buildIndex, extractSymbols, graphHtml, graphQuery, loadIndex, navCacheFile, queryIndex } from "../nav.js";
 
 function makeProject() {
   const root = mkdtempSync(join(tmpdir(), "softart-nav-"));
@@ -116,6 +116,84 @@ test("loadIndex caches to disk and refreshes when forced", () => {
     assert.equal(forced.cached, false);
     assert.equal(forced.index.files.length, 5);
     assert.match(queryIndex(forced.index, { action: "symbol", query: "addedLater" }), /src\/extra\.js:1 function addedLater/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("buildIndex extracts call/import edges with confidence, and graph/path/explain answer from them", () => {
+  const root = mkdtempSync(join(tmpdir(), "softart-graph-"));
+  try {
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(
+      join(root, "src", "auth.ts"),
+      ["export function hashPassword(pw: string) { return pw.length; }", "export function login(user: string) { return hashPassword(user); }", ""].join("\n"),
+    );
+    writeFileSync(
+      join(root, "src", "api.ts"),
+      [
+        'import { login } from "./auth";',
+        "export function handleRequest(req: string) {",
+        "  return login(req);",
+        "}",
+        "export function unused() { return 1; }",
+        "",
+      ].join("\n"),
+    );
+    const index = buildIndex(root);
+    assert.ok(Array.isArray(index.edges) && index.edges.length >= 2, JSON.stringify(index.edges));
+
+    const callEdge = index.edges.find((e) => e.kind === "call" && e.to === "src/auth.ts:hashPassword");
+    assert.ok(callEdge, JSON.stringify(index.edges));
+    assert.equal(callEdge.confidence, "EXTRACTED");
+    assert.equal(callEdge.file, "src/auth.ts");
+
+    const importEdge = index.edges.find((e) => e.kind === "import" && e.to === "src/auth.ts");
+    assert.ok(importEdge, JSON.stringify(index.edges));
+
+    // graph BFS around login: callers include handleRequest, callees include hashPassword
+    const graph = graphQuery(index, { action: "graph", query: "login", depth: 1 });
+    assert.equal(graph.center.name, "login");
+    assert.ok(graph.callees.some((n) => n.name === "hashPassword"), JSON.stringify(graph.callees));
+    assert.ok(graph.callers.some((n) => n.name === "handleRequest"), JSON.stringify(graph.callers));
+    assert.ok(graph.hubs.length > 0);
+    assert.match(queryIndex(index, { action: "graph", query: "login", depth: 1 }), /login/);
+
+    // shortest path handleRequest -> hashPassword goes through login
+    const path = graphQuery(index, { action: "path", query: "handleRequest -> hashPassword" });
+    assert.equal(path.found, true);
+    assert.deepEqual(path.path, ["src/api.ts:handleRequest", "src/auth.ts:login", "src/auth.ts:hashPassword"]);
+    assert.match(queryIndex(index, { action: "path", query: "handleRequest", target: "hashPassword" }), /Path handleRequest/);
+
+    // explain lists callers/callees
+    const explain = graphQuery(index, { action: "explain", query: "login" });
+    assert.match(explain.lines.join("\n"), /callers \(1\): handleRequest/);
+    assert.match(queryIndex(index, { action: "explain", query: "login" }), /Explain: login/);
+
+    // stats mentions edges; unknown names fail gracefully
+    assert.match(queryIndex(index, { action: "stats" }), /graph edge\(s\)/);
+    assert.equal(graphQuery(index, { action: "path", query: "login -> doesNotExist" }).found, false);
+
+    // Poisoned-cache regression: ":undefined" endpoints are dropped, never labeled "undefined"
+    const poisoned = {
+      ...index,
+      edges: [
+        ...index.edges,
+        { from: "src/api.ts:handleRequest", to: "src/auth.ts:undefined", kind: "call", confidence: "EXTRACTED", file: "src/api.ts", line: 3 },
+        { from: "src/auth.ts:undefined", to: "src/api.ts:handleRequest", kind: "call", confidence: "EXTRACTED", file: "src/auth.ts", line: 2 },
+      ],
+    };
+    const clean = graphQuery(poisoned, { action: "graph", query: "", depth: 1 });
+    assert.ok(clean.center && clean.center.label !== "undefined", JSON.stringify(clean.center));
+    assert.ok(clean.hubs.every((h) => h.label && h.label !== "undefined"), JSON.stringify(clean.hubs));
+    assert.doesNotMatch(clean.lines.join("\n"), /undefined/);
+
+    // Interactive 3D export embeds the graph and no template placeholder remains
+    const html = graphHtml(index, { query: "login", depth: 2 });
+    assert.match(html, /SoftART Code Graph — 3D/);
+    assert.match(html, /Three\.js Authors|three@0\.147\.0/);
+    assert.match(html, /src\/auth\.ts:login/);
+    assert.doesNotMatch(html, /__GRAPH_DATA__|__THREE_INLINE__/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

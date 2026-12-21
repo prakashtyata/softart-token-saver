@@ -9,11 +9,15 @@
 //
 // Mode presets off / lite / full / ultra mirror the band UI.
 
+import { exec } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { createServer } from "node:http";
+import { homedir, platform } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { Plugin } from "@opencode/plugin";
 import {
+  ALWAYS_PROTECTED_TOOLS,
   PLUGIN_ID,
   PLUGIN_NAME,
   PLUGIN_VERSION,
@@ -32,19 +36,23 @@ import {
   statsSummary,
 } from "./lib.js";
 import {
+  buildDiffReadResult,
   compactEditOutput,
+  compactGenericOutput,
   compactReadOutput,
   compactShellOutput,
+  parseReadOutput,
   rewriteCommand,
   slimDescriptionFor,
 } from "./optimize.js";
-import { loadIndex, navCacheFile, queryIndex } from "./nav.js";
+import { graphHtml, graphQuery, loadIndex, navCacheFile, queryIndex } from "./nav.js";
 import {
   addMemory,
   clearMemory,
   forgetMemory,
   loadMemory,
   memoryDigest,
+  memoryDigestRelevant,
   memoryGetText,
   memoryIndexText,
   memorySearchText,
@@ -231,28 +239,41 @@ export default Plugin.define({
     const stateFile = join(pluginDataDir, "state.json");
     const rawOptions = ctx.options && typeof ctx.options === "object" ? ctx.options : {};
 
-    const readSavedPreset = () => {
+    const readSavedState = () => {
       try {
         const saved = JSON.parse(readFileSync(stateFile, "utf8"));
-        if (saved && typeof saved.preset === "string" && PRESET_NAMES.includes(saved.preset)) return saved.preset;
+        return saved && typeof saved === "object" ? saved : {};
       } catch {
         // No saved state yet.
+        return {};
       }
-      return null;
     };
-    const savePreset = (preset) => {
+    const saveState = (patch) => {
       try {
         mkdirSync(dirname(stateFile), { recursive: true });
-        writeFileSync(stateFile, JSON.stringify({ preset, updatedAt: new Date().toISOString() }, null, 2), "utf8");
+        const next = { ...readSavedState(), ...patch, updatedAt: new Date().toISOString() };
+        writeFileSync(stateFile, JSON.stringify(next, null, 2), "utf8");
       } catch {
-        // Persisting the band choice is best effort.
+        // Persisting band choices is best effort.
       }
+    };
+    const savedState = readSavedState();
+    const savedPreset =
+      rawOptions.preset === undefined && PRESET_NAMES.includes(savedState.preset) ? savedState.preset : null;
+    // Runtime toggles saved from the band (exclude rules, auto-preset) are
+    // re-applied after every resolveConfig so preset switches keep them.
+    const applySavedOverrides = (cfg) => {
+      if (Array.isArray(savedState.excludedPaths)) {
+        cfg.excludedPaths = savedState.excludedPaths.filter((p) => typeof p === "string" && p.length > 0).slice(0, 50);
+      }
+      if (typeof savedState.autoPresetEnabled === "boolean") cfg.autoPreset.enabled = savedState.autoPresetEnabled;
+      if (Number.isFinite(savedState.guardrailMonthlyUsd)) cfg.guardrailMonthlyUsd = Math.max(0, savedState.guardrailMonthlyUsd);
+      return cfg;
     };
 
     const initialWarnings = [];
-    const savedPreset = rawOptions.preset === undefined ? readSavedPreset() : null;
     const initialRaw = savedPreset ? { ...rawOptions, preset: savedPreset } : rawOptions;
-    let config = resolveConfig(initialRaw, (message) => initialWarnings.push(message));
+    let config = applySavedOverrides(resolveConfig(initialRaw, (message) => initialWarnings.push(message)));
     const logger = createLogger(config.debug);
     for (const message of initialWarnings) logger.warn("config warning", { detail: message });
     if (savedPreset) logger.info("restored mode preset from band state", { preset: savedPreset });
@@ -263,6 +284,54 @@ export default Plugin.define({
     const sessions = new Map();
     const subAgentCache = new Map();
     const schemaSaving = { tools: new Map() };
+    // Last raw read result per session+path+range, for diff re-reads.
+    const readCache = new Map();
+    // Cached resolved configs for per-session preset overrides.
+    const sessionConfigs = new Map();
+    // Open a URL/file in the OS default browser (best effort, fire-and-forget).
+    const openInBrowser = (target) => {
+      const quoted = `"${String(target).replace(/"/g, "")}"`;
+      const command =
+        platform() === "win32" ? `start "" ${quoted}` : platform() === "darwin" ? `open ${quoted}` : `xdg-open ${quoted}`;
+      exec(command, (error) => {
+        if (error) logger.debug("could not auto-open browser", { error: errorText(error) });
+      });
+    };
+
+    // In-memory loopback page server for the interactive 3D graph: the
+    // generated HTML is served over 127.0.0.1 and never written to disk.
+    let graphServer = null;
+    let graphToken = "";
+    let graphHtmlCurrent = "";
+    const ensureGraphServer = () =>
+      new Promise((resolvePromise) => {
+        if (graphServer) {
+          resolvePromise(`http://127.0.0.1:${graphServer.address().port}/graph/${graphToken}`);
+          return;
+        }
+        graphToken = randomUUID();
+        const server = createServer((req, res) => {
+          if (req.url === `/graph/${graphToken}` && graphHtmlCurrent) {
+            res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+            res.end(graphHtmlCurrent);
+          } else {
+            res.writeHead(404, { "content-type": "text/plain" });
+            res.end("not found");
+          }
+        });
+        server.once("error", () => resolvePromise(null));
+        server.listen(0, "127.0.0.1", () => {
+          graphServer = server;
+          resolvePromise(`http://127.0.0.1:${server.address().port}/graph/${graphToken}`);
+        });
+      });
+
+    // Recent feature activity for the board's live feed (newest last, capped).
+    const recentEvents = [];
+    const pushEvent = (kind, title, detail, savedTokens = 0) => {
+      recentEvents.push({ at: Date.now(), kind, title, detail: detail ?? "", savedTokens: Math.max(0, Math.round(savedTokens) || 0) });
+      if (recentEvents.length > 60) recentEvents.splice(0, recentEvents.length - 60);
+    };
 
     const touchStats = (sessionID) => {
       const key = typeof sessionID === "string" && sessionID ? sessionID : "__unknown__";
@@ -276,6 +345,19 @@ export default Plugin.define({
         }
       }
       return stats;
+    };
+
+    // Effective config for a session: its override preset when set, else global.
+    const configFor = (sessionID) => {
+      const stats = typeof sessionID === "string" ? sessions.get(sessionID) : null;
+      const override = stats?.overridePreset;
+      if (!override || !PRESET_NAMES.includes(override)) return config;
+      const cached = sessionConfigs.get(sessionID);
+      if (cached && cached.preset === override) return cached.cfg;
+      const cfg = applySavedOverrides(resolveConfig({ ...rawOptions, preset: override }, () => {}));
+      sessionConfigs.set(sessionID, { preset: override, cfg });
+      if (sessionConfigs.size > MAX_TRACKED_SESSIONS) sessionConfigs.clear();
+      return cfg;
     };
 
     const unwrapSession = (response) => {
@@ -324,6 +406,13 @@ export default Plugin.define({
         turns: stats.turns ?? 0,
         byReason: { ...stats.byReason },
         optimizer: { ...(stats.optimizer ?? createOptimizerStats()) },
+        missedTokens: stats.missedTokens ?? 0,
+        lastPreview: Array.isArray(stats.lastPreview) ? [...stats.lastPreview] : [],
+        overridePreset: stats.overridePreset ?? null,
+        memoryGate: { ...(stats.memoryGate ?? {}) },
+        cacheDedupedParts: stats.cacheDedupedParts ?? 0,
+        autoSwitches: stats.autoSwitches ?? 0,
+        autoLast: stats.autoLast ? { ...stats.autoLast } : null,
         last: null,
       } : null;
       const sumReasons = (target, source) => {
@@ -337,6 +426,8 @@ export default Plugin.define({
         dispatches: 0,
         prunedOutputs: 0,
         tokensSaved: 0,
+        missedTokens: 0,
+        autoSwitches: 0,
         turns: 0,
         optimizerSaved: 0,
         optimizerCalls: 0,
@@ -349,6 +440,8 @@ export default Plugin.define({
         aggregate.dispatches += entry.dispatches;
         aggregate.prunedOutputs += entry.prunedOutputs;
         aggregate.tokensSaved += entry.tokensSaved;
+        aggregate.missedTokens += entry.missedTokens ?? 0;
+        aggregate.autoSwitches += entry.autoSwitches ?? 0;
         aggregate.turns += entry.turns ?? 0;
         sumReasons(aggregate.byReason, entry.byReason);
         sumReasons(aggregate.byReasonTokens, entry.byReasonTokens);
@@ -395,9 +488,23 @@ export default Plugin.define({
           editLineRanges: Boolean(config.enabled && config.slim.enabled && config.slim.editLineRanges),
           shellRewrite: Boolean(config.enabled && config.shellFilter.enabled && config.shellFilter.rewriteCommands),
           shellCompact: Boolean(config.enabled && config.shellFilter.enabled && config.shellFilter.compactOutput),
+          failureOnly: Boolean(config.enabled && config.shellFilter.enabled && config.shellFilter.compactOutput && config.shellFilter.failureOnly),
+          genericCompact: Boolean(config.enabled && config.slim.enabled && config.slim.genericCompact),
+          diffReads: Boolean(config.enabled && config.slim.enabled && config.slim.compactReads && config.slim.diffReads),
+          cacheStablePrefix: Boolean(config.enabled && config.cacheStablePrefix),
+          relevanceGate: Boolean(config.enabled && config.memory.enabled && config.memory.injectDigest && config.memory.relevanceGate),
           nav: Boolean(config.enabled && config.nav.enabled),
           memory: Boolean(config.enabled && config.memory.enabled),
         },
+        autoPreset: {
+          enabled: Boolean(config.autoPreset?.enabled),
+          state: config.preset,
+          switches: aggregate.autoSwitches ?? 0,
+          last: stats?.autoLast ?? null,
+        },
+        excludedPaths: [...(Array.isArray(config.excludedPaths) ? config.excludedPaths : [])],
+        guardrailMonthlyUsd: config.guardrailMonthlyUsd ?? 0,
+        activity: recentEvents.slice(-30).reverse(),
         sessionID: sessionID ?? null,
         session: summary,
         since: stats?.since ?? null,
@@ -417,18 +524,91 @@ export default Plugin.define({
       };
     };
 
-    const applyPreset = (preset) => {
+    const applyPreset = (preset, persist = true) => {
       if (typeof preset !== "string" || !PRESET_NAMES.includes(preset)) {
         return { ok: false, preset: config.preset, enabled: Boolean(config.enabled), message: `unknown preset "${String(preset)}"` };
       }
-      config = resolveConfig({ ...rawOptions, preset }, (message) => logger.warn("config warning", { detail: message }));
-      savePreset(preset);
+      config = applySavedOverrides(resolveConfig({ ...rawOptions, preset }, (message) => logger.warn("config warning", { detail: message })));
+      if (persist) saveState({ preset });
       logger.info("mode preset changed", { preset, enabled: config.enabled });
       return { ok: true, preset: config.preset, enabled: Boolean(config.enabled), message: `SoftART Token Saver mode: ${config.preset}` };
     };
 
     // ---------------------------------------------------------------------
     // 1) Context hook: outbound pruning + optional memory digest
+
+    // Last user message text (for relevance-gated memory injection).
+    const lastUserText = (messages) => {
+      const parts = [];
+      for (let i = messages.length - 1; i >= 0 && parts.length === 0; i--) {
+        const message = messages[i];
+        if (!message || message.role !== "user") continue;
+        if (typeof message.content === "string") parts.push(message.content);
+        else if (Array.isArray(message.content)) {
+          for (const part of message.content) {
+            if (typeof part?.text === "string") parts.push(part.text);
+            else if (typeof part?.value === "string" && part.type === "text") parts.push(part.value);
+          }
+        }
+      }
+      return parts.join("\n").slice(0, 4000);
+    };
+
+    // Prompt-cache stability: dedupe identical system parts (keep first) and
+    // move SoftART's volatile parts (memory digest, context hint) to the end
+    // so the stable prefix stays byte-identical across requests.
+    const stabilizeSystemParts = (system, stats) => {
+      const seen = new Set();
+      const stable = [];
+      const memory = [];
+      const hint = [];
+      let deduped = 0;
+      for (const part of system) {
+        const text = typeof part?.text === "string" ? part.text : null;
+        if (text !== null) {
+          if (seen.has(text)) {
+            deduped++;
+            continue;
+          }
+          seen.add(text);
+          if (text.includes("[SoftART project memory]")) {
+            memory.push(part);
+            continue;
+          }
+          if (text.includes("[SoftART context hint]")) {
+            hint.push(part);
+            continue;
+          }
+        }
+        stable.push(part);
+      }
+      if (deduped > 0 && stats) stats.cacheDedupedParts = (stats.cacheDedupedParts ?? 0) + deduped;
+      return [...stable, ...memory, ...hint];
+    };
+
+    const AUTO_RANK = { lite: 0, full: 1, ultra: 2 };
+    const suggestedAutoPreset = (toolTokens) => {
+      if (toolTokens >= 60000) return "ultra";
+      if (toolTokens >= 20000) return "full";
+      return "lite";
+    };
+    const maybeAutoPreset = (stats, toolTokens) => {
+      if (stats?.overridePreset) return; // manual per-session choice wins
+      if (!config.enabled || !config.autoPreset?.enabled) return;
+      const current = config.preset;
+      if (!(current in AUTO_RANK)) return; // off: auto stays out of the way
+      const suggested = suggestedAutoPreset(toolTokens);
+      const lowerThreshold = current === "ultra" ? 60000 : current === "full" ? 20000 : 0;
+      const shouldUp = AUTO_RANK[suggested] > AUTO_RANK[current];
+      const shouldDown = AUTO_RANK[suggested] < AUTO_RANK[current] && toolTokens < lowerThreshold * 0.65;
+      if (!shouldUp && !shouldDown) return;
+      const from = current;
+      applyPreset(suggested, false);
+      stats.autoSwitches = (stats.autoSwitches ?? 0) + 1;
+      stats.autoLast = { from, to: suggested, at: Date.now(), toolTokens };
+      pushEvent("auto", "Auto-preset switched", `${from} → ${suggested} · ~${Math.round(toolTokens)} tool tokens`, 0);
+      logger.info("auto-preset switched mode", { from, to: suggested, toolTokens });
+    };
 
     const handleContext = async (event) => {
       try {
@@ -439,9 +619,10 @@ export default Plugin.define({
           return;
         }
 
+        const cfg = configFor(event.sessionID);
         let dispatchStats;
-        if (config.enabled) {
-          const result = pruneTranscript(event.messages, config);
+        if (cfg.enabled) {
+          const result = pruneTranscript(event.messages, cfg);
           dispatchStats = result.stats;
           if (result.stats.prunedCount > 0) {
             // Only the outbound transcript is modified; stored history is untouched.
@@ -455,6 +636,7 @@ export default Plugin.define({
             rawTokens: 0,
             finalTokens: 0,
             savedTokens: 0,
+            missedTokens: 0,
             prunedCount: 0,
             byReason: { dedupe: 0, supersededReads: 0, purgeErrors: 0, budget: 0 },
             byReasonTokens: { dedupe: 0, supersededReads: 0, purgeErrors: 0, budget: 0 },
@@ -463,13 +645,50 @@ export default Plugin.define({
         }
 
         const stats = touchStats(event.sessionID);
+        const prunedBefore = stats.prunedOutputs ?? 0;
+        const savedBefore = stats.tokensSaved ?? 0;
         recordDispatch(stats, dispatchStats, Date.now());
+        maybeAutoPreset(stats, dispatchStats.rawTokens ?? 0);
+        const newPruned = (stats.prunedOutputs ?? 0) - prunedBefore;
+        if (newPruned > 0) {
+          const parts = Object.entries(dispatchStats.byReason || {})
+            .filter(([, n]) => n > 0)
+            .map(([reason, n]) => `${n} ${reason}`)
+            .join(" · ");
+          pushEvent(
+            "prune",
+            `Pruned ${newPruned} new output(s)`,
+            parts + (dispatchStats.excludedCount > 0 ? ` · ${dispatchStats.excludedCount} via exclude rules` : ""),
+            Math.max(0, (stats.tokensSaved ?? 0) - savedBefore),
+          );
+        }
 
         // Persistent project memory digest (titles only, appended once).
-        if (config.enabled && config.memory.enabled && config.memory.injectDigest && Array.isArray(event.system)) {
+        // With relevanceGate on, only records matching the latest user
+        // message are injected; no match means no digest tokens at all.
+        if (cfg.enabled && cfg.memory.enabled && cfg.memory.injectDigest && Array.isArray(event.system)) {
           try {
             const records = loadMemory(memoryFile(), directory);
-            const digest = memoryDigest(records, config.memory.maxDigestItems);
+            const gated = cfg.memory.relevanceGate === true;
+            const digest = gated
+              ? memoryDigestRelevant(records, lastUserText(event.messages), cfg.memory.maxDigestItems)
+              : memoryDigest(records, cfg.memory.maxDigestItems);
+            const injectedItems = digest ? digest.split("\n").filter((line) => line.startsWith("- ")).length : 0;
+            stats.memoryGate = {
+              at: Date.now(),
+              injected: injectedItems,
+              total: records.length,
+              relevant: gated ? injectedItems > 0 : true,
+              gated,
+            };
+            if (gated) {
+              pushEvent(
+                "memory",
+                "Memory digest gated",
+                injectedItems > 0 ? `injected ${injectedItems} of ${records.length} record(s)` : `no relevant records — digest skipped`,
+                0,
+              );
+            }
             if (digest && !event.system.some((part) => typeof part?.text === "string" && part.text.includes("[SoftART project memory]"))) {
               event.system = [...event.system, { type: "text", text: digest }];
             }
@@ -482,8 +701,8 @@ export default Plugin.define({
         // large, nudge the agent toward structural navigation and targeted
         // reads. Appended once per request (marker-checked), outbound-only.
         if (
-          config.enabled &&
-          config.preset !== "lite" &&
+          cfg.enabled &&
+          cfg.preset !== "lite" &&
           Array.isArray(event.system) &&
           dispatchStats.rawTokens > 60000 &&
           !event.system.some((part) => typeof part?.text === "string" && part.text.includes("[SoftART context hint]"))
@@ -497,6 +716,13 @@ export default Plugin.define({
             },
           ];
           logger.info("context hint injected", { sessionID: event.sessionID, rawTokens: dispatchStats.rawTokens, savedTokens: saved });
+        }
+
+        if (cfg.enabled && cfg.cacheStablePrefix && Array.isArray(event.system)) {
+          const beforeDeduped = stats.cacheDedupedParts ?? 0;
+          event.system = stabilizeSystemParts(event.system, stats);
+          const dedupedNow = (stats.cacheDedupedParts ?? 0) - beforeDeduped;
+          if (dedupedNow > 0) pushEvent("cache", "Cache-stable prefix", `deduped ${dedupedNow} identical system part(s)`, 0);
         }
 
         if (dispatchStats.prunedCount > 0) {
@@ -542,7 +768,7 @@ export default Plugin.define({
       "SoftART Token Saver: report context-pruning and optimizer statistics for this session, or switch the optimizer mode (off, lite, full, ultra). Input: action = stats (default) | status | set_preset (needs preset).";
 
     const CODE_NAV_DESCRIPTION =
-      "Structural code navigation over workspace source files (outline, symbol search, references) — cheaper than reading whole files. Actions: outline [query = path filter], symbol [query = name substring or /regex/], refs [query = identifier], file [query = exact path], stats. refresh=true rebuilds the index.";
+      "Structural code navigation over workspace source files (outline, symbol search, references, call/import graph) — cheaper than reading whole files. Actions: outline [query = path filter], symbol [query = name substring or /regex/], refs [query = identifier], file [query = exact path], graph [query = symbol/file, depth 1-3: BFS neighborhood as annotated hops], path [query = \"A -> B\" or query=A + target=B: shortest connection], explain [query = symbol: callers/callees/blast radius], stats. Graph edges carry EXTRACTED/AMBIGUOUS confidence with file:line citations. refresh=true rebuilds the index.";
 
     const MEMORY_DESCRIPTION =
       "Persistent project memory that survives across sessions. Progressive disclosure: action=index lists recent titles; action=search with query=... finds matches; action=get with id=... returns full text; action=add with title=... and text=... saves (optional kind, tags, files); action=forget with id=...; action=clear.";
@@ -576,9 +802,10 @@ export default Plugin.define({
           return { content: JSON.stringify(buildStatus(sessionID), null, 2), metadata: buildStatus(sessionID) };
         }
         const stats = sessions.get(sessionID);
+        const eff = configFor(sessionID);
         return {
-          content: formatStats(stats, config),
-          metadata: { ...(statsSummary(stats) ?? {}), preset: config.preset, enabled: Boolean(config.enabled) },
+          content: formatStats(stats, eff),
+          metadata: { ...(statsSummary(stats) ?? {}), preset: eff.preset, enabled: Boolean(eff.enabled) },
         };
       },
     });
@@ -589,9 +816,12 @@ export default Plugin.define({
       input: {
         type: "object",
         properties: {
-          action: { type: "string", enum: ["outline", "symbol", "refs", "file", "stats"] },
+          action: { type: "string", enum: ["outline", "symbol", "refs", "file", "stats", "graph", "path", "explain"] },
           query: { type: "string" },
+          target: { type: "string" },
+          depth: { type: "integer", minimum: 1, maximum: 3 },
           limit: { type: "integer", minimum: 1, maximum: 120 },
+          maxChars: { type: "integer", minimum: 800, maximum: 12000 },
           refresh: { type: "boolean" },
         },
         required: ["action"],
@@ -599,13 +829,22 @@ export default Plugin.define({
       },
       options: { codemode: false, permission: "code_nav" },
       execute: async (input, toolContext) => {
-        if (!config.enabled || !config.nav.enabled) {
-          return { content: `code_nav is disabled in mode "${config.preset}".`, metadata: { enabled: false, preset: config.preset } };
+        const cfg = configFor(toolContext?.sessionID);
+        if (!cfg.enabled || !cfg.nav.enabled) {
+          return { content: `code_nav is disabled in mode "${cfg.preset}".`, metadata: { enabled: false, preset: cfg.preset } };
         }
         try {
           const loaded = loadIndex(directory, { cacheFile: navFile(), force: input?.refresh === true });
           const text = queryIndex(loaded.index, input ?? {});
           recordOptimization(touchStats(toolContext?.sessionID), "nav");
+          if (input?.action === "graph" || input?.action === "path" || input?.action === "explain") {
+            pushEvent(
+              "graph",
+              `Graph ${input.action}`,
+              `${input.query ?? ""}${input.target ? " -> " + input.target : ""}`.trim().slice(0, 80),
+              0,
+            );
+          }
           const symbolCount = loaded.index.files.reduce((sum, file) => sum + file.symbols.length, 0);
           logger.debug("code_nav query", {
             action: input?.action,
@@ -645,8 +884,9 @@ export default Plugin.define({
       },
       options: { codemode: false, permission: "memory" },
       execute: async (input, toolContext) => {
-        if (!config.enabled || !config.memory.enabled) {
-          return { content: `memory is disabled in mode "${config.preset}".`, metadata: { enabled: false, preset: config.preset } };
+        const cfg = configFor(toolContext?.sessionID);
+        if (!cfg.enabled || !cfg.memory.enabled) {
+          return { content: `memory is disabled in mode "${cfg.preset}".`, metadata: { enabled: false, preset: cfg.preset } };
         }
         const action = typeof input?.action === "string" ? input.action : "index";
         const file = memoryFile();
@@ -756,11 +996,13 @@ export default Plugin.define({
     try {
       beforeRegistration = await ctx.tool.hook("execute.before", async (event) => {
         try {
-          if (!event || !config.enabled) return;
+          if (!event) return;
+          const cfg = configFor(event.sessionID);
+          if (!cfg.enabled) return;
           if (await skippedForSession(event.sessionID)) return;
           const tool = event.tool;
           if (tool === "shell" || tool === "bash") {
-            if (!(config.shellFilter.enabled && config.shellFilter.rewriteCommands)) return;
+            if (!(cfg.shellFilter.enabled && cfg.shellFilter.rewriteCommands)) return;
             const input = event.input;
             if (!input || typeof input !== "object" || typeof input.command !== "string") return;
             const rewritten = rewriteCommand(input.command, process.platform);
@@ -777,7 +1019,7 @@ export default Plugin.define({
             }
             return;
           }
-          if (tool === "edit" && config.slim.enabled && config.slim.editLineRanges) {
+          if (tool === "edit" && cfg.slim.enabled && cfg.slim.editLineRanges) {
             expandEditLineRange(event);
           }
         } catch (error) {
@@ -797,15 +1039,48 @@ export default Plugin.define({
     const handleAfter = async (event) => {
       try {
         if (!event || event.status !== "completed") return;
-        if (!config.enabled) return;
-        if (event.tool !== "read" && event.tool !== "edit" && event.tool !== "shell" && event.tool !== "bash") return;
+        const cfg = configFor(event.sessionID);
+        if (!cfg.enabled) return;
         if (await skippedForSession(event.sessionID)) return;
         const result = event.result;
         const textInfo = readResultText(result);
         if (!textInfo) return;
 
         if (event.tool === "read") {
-          if (!(config.slim.enabled && config.slim.compactReads)) return;
+          if (!(cfg.slim.enabled && cfg.slim.compactReads)) return;
+          // Diff re-reads: a repeat read of the same path+range becomes an
+          // unchanged placeholder or a compact +/- diff vs the previous read.
+          if (cfg.slim.diffReads) {
+            const parsed = parseReadOutput(textInfo.text);
+            if (parsed) {
+              const cacheKey = `${event.sessionID ?? ""}|${parsed.path}|${parsed.start}-${parsed.end}`;
+              const previous = readCache.get(cacheKey);
+              readCache.set(cacheKey, textInfo.text);
+              if (readCache.size > 500) readCache.clear();
+              if (previous) {
+                const diffed = buildDiffReadResult(previous, textInfo.text);
+                if (diffed && diffed.changed) {
+                  if (!replaceResultText(event, result, textInfo.prop, diffed.text)) return;
+                  const savedTokens = Math.max(0, estimateTokens(textInfo.text) - estimateTokens(diffed.text));
+                  recordOptimization(touchStats(event.sessionID), "diffRead", savedTokens);
+                  pushEvent(
+                    "diffRead",
+                    diffed.kind === "unchanged" ? "Unchanged re-read" : "Changed re-read (diff)",
+                    `${parsed.path}:${parsed.start}-${parsed.end}`,
+                    savedTokens,
+                  );
+                  logger.debug("diffed repeated read", {
+                    sessionID: event.sessionID,
+                    kind: diffed.kind,
+                    savedTokens,
+                    addedLines: diffed.addedLines,
+                    removedLines: diffed.removedLines,
+                  });
+                  return;
+                }
+              }
+            }
+          }
           const compacted = compactReadOutput(textInfo.text, directory);
           if (!compacted.changed) return;
           if (!replaceResultText(event, result, textInfo.prop, compacted.text)) return;
@@ -820,7 +1095,7 @@ export default Plugin.define({
         }
 
         if (event.tool === "edit") {
-          if (!(config.slim.enabled && config.slim.compactEdits)) return;
+          if (!(cfg.slim.enabled && cfg.slim.compactEdits)) return;
           const compacted = compactEditOutput(textInfo.text);
           if (!compacted.changed) return;
           if (!replaceResultText(event, result, textInfo.prop, compacted.text)) return;
@@ -828,18 +1103,37 @@ export default Plugin.define({
           return;
         }
 
+        if (event.tool !== "shell" && event.tool !== "bash") {
+          // Generic compaction for every other tool's text output: minified
+          // JSON, collapsed duplicate lines, capped long outputs. Protected
+          // tools (question, todo, skill, our own) are never touched.
+          if (cfg.slim.enabled && cfg.slim.genericCompact && !ALWAYS_PROTECTED_TOOLS.includes(event.tool)) {
+            const compacted = compactGenericOutput(textInfo.text);
+            if (compacted.changed && replaceResultText(event, result, textInfo.prop, compacted.text)) {
+              const savedTokens = Math.max(0, estimateTokens(textInfo.text) - estimateTokens(compacted.text));
+              recordOptimization(touchStats(event.sessionID), "genericCompact", savedTokens);
+              if (savedTokens >= 100) pushEvent("generic", "Generic output compacted", String(event.tool).slice(0, 60), savedTokens);
+            }
+          }
+          return;
+        }
+
         // shell / bash
-        if (!(config.shellFilter.enabled && config.shellFilter.compactOutput)) return;
+        if (!(cfg.shellFilter.enabled && cfg.shellFilter.compactOutput)) return;
         const input = event.input;
         const command = input && typeof input === "object" && typeof input.command === "string" ? input.command : "";
         const compacted = compactShellOutput(command, textInfo.text, {
-          maxLines: config.shellFilter.maxLines,
-          maxChars: config.shellFilter.maxChars,
+          maxLines: cfg.shellFilter.maxLines,
+          maxChars: cfg.shellFilter.maxChars,
+          failureOnly: cfg.shellFilter.failureOnly === true,
         });
         if (!compacted.changed) return;
         if (!replaceResultText(event, result, textInfo.prop, compacted.text)) return;
         const savedTokens = Math.max(0, estimateTokens(textInfo.text) - estimateTokens(compacted.text));
         recordOptimization(touchStats(event.sessionID), "shellCompact", savedTokens);
+        if (compacted.family === "failure-only") {
+          pushEvent("shell", "Failure-only shell filter", command.slice(0, 60), savedTokens);
+        }
         logger.debug("compacted shell output", {
           sessionID: event.sessionID,
           family: compacted.family,
@@ -905,6 +1199,137 @@ export default Plugin.define({
             additionalProperties: true,
           },
         },
+        setExcludedPaths: {
+          input: {
+            type: "object",
+            properties: { paths: { type: "array", items: { type: "string" } } },
+            required: ["paths"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              excludedPaths: { type: "array", items: { type: "string" } },
+            },
+            required: ["ok", "excludedPaths"],
+            additionalProperties: true,
+          },
+        },
+        setSessionPreset: {
+          input: {
+            type: "object",
+            properties: {
+              sessionID: { type: "string" },
+              preset: { type: ["string", "null"], enum: [...PRESET_NAMES, null] },
+            },
+            required: ["sessionID"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              sessionID: { type: "string" },
+              preset: { type: ["string", "null"] },
+              effectivePreset: { type: "string" },
+            },
+            required: ["ok", "sessionID", "effectivePreset"],
+            additionalProperties: true,
+          },
+        },
+        setGuardrail: {
+          input: {
+            type: "object",
+            properties: { usd: { type: "number", minimum: 0 } },
+            required: ["usd"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              guardrailMonthlyUsd: { type: "number" },
+            },
+            required: ["ok", "guardrailMonthlyUsd"],
+            additionalProperties: true,
+          },
+        },
+        setAutoPreset: {
+          input: {
+            type: "object",
+            properties: { enabled: { type: "boolean" } },
+            required: ["enabled"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              enabled: { type: "boolean" },
+              preset: { type: "string" },
+            },
+            required: ["ok", "enabled", "preset"],
+            additionalProperties: true,
+          },
+        },
+        graphExport: {
+          input: {
+            type: "object",
+            properties: {
+              query: { type: "string" },
+              depth: { type: "integer", minimum: 1, maximum: 3 },
+              directory: { type: "string" },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              url: { type: "string" },
+              path: { type: "string" },
+            },
+            required: ["ok", "path"],
+            additionalProperties: true,
+          },
+        },
+        graphOpenExternal: {
+          input: {
+            type: "object",
+            properties: { target: { type: "string" } },
+            required: ["target"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+            additionalProperties: true,
+          },
+        },
+        graph: {
+          input: {
+            type: "object",
+            properties: {
+              action: { type: "string", enum: ["graph", "path", "explain"] },
+              query: { type: "string" },
+              target: { type: "string" },
+              depth: { type: "integer", minimum: 1, maximum: 3 },
+              directory: { type: "string" },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              action: { type: "string" },
+              found: { type: "boolean" },
+            },
+            required: ["action", "found"],
+            additionalProperties: true,
+          },
+        },
         stats: {
           input: {
             type: "object",
@@ -927,9 +1352,79 @@ export default Plugin.define({
       rpcRegistration = await ctx.rpc.register(rpcDefinition, {
         status: async (input) => buildStatus(input?.sessionID),
         setPreset: async (input) => applyPreset(input?.preset),
+        setExcludedPaths: async (input) => {
+          const paths = (Array.isArray(input?.paths) ? input.paths : [])
+            .filter((p) => typeof p === "string" && p.trim().length > 0)
+            .map((p) => p.trim())
+            .slice(0, 50);
+          config.excludedPaths = paths;
+          savedState.excludedPaths = paths;
+          saveState({ excludedPaths: paths });
+          logger.info("exclude rules updated", { count: paths.length });
+          return { ok: true, excludedPaths: [...paths] };
+        },
+        setAutoPreset: async (input) => {
+          const enabled = input?.enabled === true;
+          config.autoPreset.enabled = enabled;
+          savedState.autoPresetEnabled = enabled;
+          saveState({ autoPresetEnabled: enabled });
+          logger.info("auto-preset toggled", { enabled, preset: config.preset });
+          return { ok: true, enabled, preset: config.preset };
+        },
+        setSessionPreset: async (input) => {
+          const sessionID = typeof input?.sessionID === "string" ? input.sessionID : "";
+          const preset = typeof input?.preset === "string" && PRESET_NAMES.includes(input.preset) ? input.preset : null;
+          const stats = touchStats(sessionID || "__unknown__");
+          stats.overridePreset = preset;
+          sessionConfigs.delete(sessionID);
+          logger.info("per-session preset override changed", { sessionID, preset });
+          return { ok: true, sessionID, preset, effectivePreset: configFor(sessionID).preset };
+        },
+        setGuardrail: async (input) => {
+          const usd = Number.isFinite(input?.usd) ? Math.max(0, input.usd) : 0;
+          config.guardrailMonthlyUsd = usd;
+          savedState.guardrailMonthlyUsd = usd;
+          saveState({ guardrailMonthlyUsd: usd });
+          sessionConfigs.clear();
+          logger.info("spend guardrail updated", { usd });
+          return { ok: true, guardrailMonthlyUsd: usd };
+        },
+        graphExport: async (input) => {
+          const root = typeof input?.directory === "string" && input.directory ? input.directory : directory;
+          const loaded = loadIndex(root, { cacheFile: navFile() });
+          graphHtmlCurrent = graphHtml(loaded.index, { query: input?.query ?? "", depth: input?.depth ?? 2 });
+          const url = await ensureGraphServer();
+          if (url) {
+            pushEvent("graph", "3D graph served in memory", url, 0);
+            logger.info("interactive 3D graph served in memory (no file written)", { url });
+            return { ok: true, url, path: url, opened: true };
+          }
+          // Fallback if the loopback bind failed: write the file as before.
+          const outPath = join(dirname(navFile()), "softart-graph-3d.html");
+          mkdirSync(dirname(outPath), { recursive: true });
+          writeFileSync(outPath, graphHtmlCurrent, "utf8");
+          pushEvent("graph", "3D graph exported to file", outPath, 0);
+          logger.info("interactive 3D graph exported to file", { path: outPath });
+          return { ok: true, path: outPath, opened: true };
+        },
+        graphOpenExternal: async (input) => {
+          const target = typeof input?.target === "string" ? input.target : "";
+          if (target.startsWith("http://127.0.0.1:") || target.startsWith("https://127.0.0.1:")) openInBrowser(target);
+          return { ok: Boolean(target) };
+        },
+        graph: async (input) => {
+          const root = typeof input?.directory === "string" && input.directory ? input.directory : directory;
+          const loaded = loadIndex(root, { cacheFile: navFile() });
+          return graphQuery(loaded.index, {
+            action: typeof input?.action === "string" ? input.action : "graph",
+            query: input?.query ?? "",
+            target: input?.target ?? "",
+            depth: input?.depth ?? 2,
+          });
+        },
         stats: async (input) => {
           const sessionID = input?.sessionID;
-          return { text: formatStats(sessionID ? sessions.get(sessionID) : undefined, config), preset: config.preset };
+          return { text: formatStats(sessionID ? sessions.get(sessionID) : undefined, configFor(sessionID)), preset: configFor(sessionID).preset };
         },
       });
     } catch (error) {

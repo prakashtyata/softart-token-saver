@@ -55,10 +55,12 @@ const REASON_META = [
 
 const LAYER_META = [
   { id: "readCompact", label: "Compact read headers" },
+  { id: "diffRead", label: "Diff re-reads" },
   { id: "editCompact", label: "Compact edit results" },
   { id: "editRange", label: "Edit line ranges" },
   { id: "shellRewrite", label: "Shell rewrites" },
   { id: "shellCompact", label: "Shell compaction" },
+  { id: "genericCompact", label: "Generic compaction" },
   { id: "nav", label: "Code navigation" },
   { id: "memory", label: "Project memory" },
 ];
@@ -301,6 +303,11 @@ export default plugin.defineWindow((ctx) => {
   let statusSeq = 0;
   let lastPreset = "full";
   let presetBusy = "";
+  // null = auto (expanded on wide screens, collapsed on narrow ones);
+  // the toggle arrow sets an explicit choice for this window's lifetime.
+  let bandCollapsedOverride = null;
+  let guardrailAlertedFor = 0;
+  const graphState = { version: 0, loading: false, error: "", result: null, query: "", depth: 2, exporting: false, exportPath: "" };
   let lastSession = null;
   let refreshDelay = null;
 
@@ -428,6 +435,22 @@ export default plugin.defineWindow((ctx) => {
         status.data = payload;
         status.error = "";
         lastPreset = payload.preset;
+        const limit = Number(payload.guardrailMonthlyUsd) || 0;
+        const spent30d = payload.windows && payload.windows.m30 ? Number(payload.windows.m30.cost) || 0 : 0;
+        if (limit > 0 && spent30d >= limit) {
+          const marker = Math.floor(spent30d / limit);
+          if (marker !== guardrailAlertedFor) {
+            guardrailAlertedFor = marker;
+            try {
+              Toast.Error(
+                "Token Saver spend guardrail",
+                "$" + spent30d.toFixed(2) + " spent in 30 days (limit $" + limit + "). Switch to ultra or compact to slow spend.",
+              );
+            } catch (err) {
+              // Toasts are best effort.
+            }
+          }
+        }
       } else {
         status.error = rpcErrorText(res);
       }
@@ -572,6 +595,91 @@ export default plugin.defineWindow((ctx) => {
     } else {
       changed.Fire();
       Toast.Error("Could not switch Token Saver mode", rpcErrorText(res));
+    }
+  }
+
+  async function setExcludedPathsRpc(paths) {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "setExcludedPaths", { paths }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      if (status.data) {
+        status.data = Object.assign({}, status.data, { excludedPaths: payload.excludedPaths || paths });
+      }
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      changed.Fire();
+      Toast.Error("Could not update exclude rules", rpcErrorText(res));
+    }
+  }
+
+  async function setAutoPresetRpc(enabled) {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "setAutoPreset", { enabled }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      if (status.data) {
+        status.data = Object.assign({}, status.data, {
+          autoPreset: Object.assign({}, status.data.autoPreset, { enabled: Boolean(payload.enabled), state: payload.preset }),
+        });
+      }
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      changed.Fire();
+      Toast.Error("Could not toggle auto-preset", rpcErrorText(res));
+    }
+  }
+
+  async function setSessionPresetRpc(preset) {
+    if (!routed.sessionId) return;
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "setSessionPreset", { sessionID: routed.sessionId, preset: preset || null }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      changed.Fire();
+      Toast.Error("Could not set this session's mode", rpcErrorText(res));
+    }
+  }
+
+  async function setGuardrailRpc(usd) {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "setGuardrail", { usd }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      guardrailAlertedFor = 0;
+      if (status.data) {
+        status.data = Object.assign({}, status.data, { guardrailMonthlyUsd: Number(payload.guardrailMonthlyUsd) || 0 });
+      }
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      changed.Fire();
+      Toast.Error("Could not update spend guardrail", rpcErrorText(res));
     }
   }
 
@@ -731,7 +839,7 @@ export default plugin.defineWindow((ctx) => {
 
   function brandLockup(p, compact) {
     if (compact) return brandMark(p);
-    return ui.row({ key: "sa-brand", align: "center", gap: 7, shrink: true }, [
+    return ui.row({ key: "sa-brand", align: "center", gap: 4, shrink: true }, [
       brandMark(p),
       ui.text("Token Saver", { size: 11.5, weight: "medium", color: p.primaryHi, tracking: 0.2, noWrap: true }),
     ]);
@@ -742,7 +850,7 @@ export default plugin.defineWindow((ctx) => {
       const on = m.id === active;
       const props = {
         key: "sa-mode-" + m.id,
-        px: 11,
+        px: 6,
         py: 4,
         radius: 999,
         align: "center",
@@ -767,7 +875,7 @@ export default plugin.defineWindow((ctx) => {
       }
       return ui.row(props, [
         ui.text(m.label, {
-          size: 12,
+          size: 11.5,
           weight: on ? "semibold" : "medium",
           color: on ? "#FFFFFF" : p.muted,
           tracking: 0.1,
@@ -778,8 +886,8 @@ export default plugin.defineWindow((ctx) => {
       {
         key: "sa-modes",
         align: "center",
-        gap: 2,
-        pad: 3,
+        gap: 1,
+        pad: 2,
         radius: 999,
         fill: p.track,
         border: p.hairline,
@@ -799,12 +907,12 @@ export default plugin.defineWindow((ctx) => {
     const hoverInk = primary ? "#FFFFFF" : p.text;
     const props = {
       key: "sa-act-" + o.key,
-      px: o.label ? 10 : 7,
-      py: 5,
+      px: o.label ? 5 : 6,
+      py: 4,
       radius: 9,
       align: "center",
       justify: "center",
-      gap: 5,
+      gap: 3,
       role: "button",
       label: o.label || o.helpLabel || o.key,
       help: o.help,
@@ -827,11 +935,11 @@ export default plugin.defineWindow((ctx) => {
       props.press = p.actionPress;
     }
     const kids = [];
-    if (o.icon) kids.push(ui.icon(o.icon, { size: 13, color: ink, hoverGroupColor: hoverInk }));
+    if (o.icon) kids.push(ui.icon(o.icon, { size: 11, color: ink, hoverGroupColor: hoverInk }));
     if (o.label) {
       kids.push(
         ui.text(o.label, {
-          size: 12,
+          size: 11.5,
           weight: primary ? "semibold" : "medium",
           color: ink,
           hoverGroupColor: hoverInk,
@@ -965,6 +1073,170 @@ export default plugin.defineWindow((ctx) => {
     ]);
   }
 
+  function bandIsCollapsed() {
+    return bandCollapsedOverride === null ? isNarrow() : bandCollapsedOverride;
+  }
+
+  function toggleBand() {
+    bandCollapsedOverride = !bandIsCollapsed();
+    changed.Fire();
+  }
+
+  function bandToggleButton(p, collapsed) {
+    // Ghost button matching the action buttons: no box of its own, chevron
+    // flips with state (ships in icons/chevron-down.svg / chevron-up.svg).
+    return ui.row(
+      {
+        key: "sa-band-toggle",
+        px: 5,
+        py: 4,
+        ml: 3,
+        radius: 9,
+        align: "center",
+        justify: "center",
+        shrink: true,
+        fill: "#00000000",
+        hover: p.actionHover,
+        press: p.actionPress,
+        hoverGroup: true,
+        role: "button",
+        label: collapsed ? "Expand Token Saver details" : "Collapse Token Saver details",
+        help: collapsed
+          ? "Expand the band to show cost, token, saved and agent-time metrics."
+          : "Collapse the band to a one-line summary to save vertical space.",
+        focusable: true,
+        cursor: "pointer",
+        onPress: () => toggleBand(),
+      },
+      [
+        ui.icon(collapsed ? "chevron-up" : "chevron-down", {
+          size: 14,
+          color: p.actionText,
+          hoverGroupColor: p.text,
+        }),
+      ],
+    );
+  }
+
+  async function fetchGraph(query, depth) {
+    graphState.loading = true;
+    graphState.query = query || "";
+    if (depth) graphState.depth = depth;
+    graphState.version++;
+    changed.Fire();
+    let res = null;
+    try {
+      res = await Server.RpcAsync(
+        RPC_ID,
+        "graph",
+        { action: "graph", query: graphState.query, depth: graphState.depth, directory: routed.directory || "" },
+        rpcOptions(),
+      );
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    graphState.loading = false;
+    if (res && res.ok && payload) {
+      graphState.result = payload;
+      graphState.error = "";
+    } else {
+      graphState.error = rpcErrorText(res);
+    }
+    graphState.version++;
+    changed.Fire();
+  }
+
+  // Best-effort in-app browser open: probe host services/commands that may
+  // expose tab opening. Returns true when something accepted the URL.
+  function tryOpenInAppBrowser(url) {
+    const attempts = [];
+    for (const name of ["Browser", "Tabs", "BrowserTabs", "Preview", "Webview"]) {
+      let svc = null;
+      try {
+        svc = ctx.GetService(name);
+      } catch (err) {
+        svc = null;
+      }
+      if (!svc) continue;
+      for (const method of ["Open", "OpenTab", "Navigate", "Show", "OpenUrl", "OpenURL", "OpenPreview"]) {
+        if (typeof svc[method] === "function") attempts.push(() => svc[method](url));
+      }
+    }
+    if (Layout) {
+      for (const method of ["OpenBrowser", "OpenTab", "OpenUrl", "OpenURL"]) {
+        if (typeof Layout[method] === "function") attempts.push(() => Layout[method](url));
+      }
+    }
+    for (const attempt of attempts) {
+      try {
+        const result = attempt();
+        if (result && typeof result.catch === "function") result.catch(() => {});
+        return true;
+      } catch (err) {
+        // Try the next candidate.
+      }
+    }
+    for (const cmd of ["browser.open", "browser.openTab", "preview.open", "tab.open", "webview.open"]) {
+      try {
+        if (Commands.Run(cmd, url)) return true;
+      } catch (err) {
+        // Unknown command — keep trying / fall back.
+      }
+    }
+    return false;
+  }
+
+  async function exportGraphRpc() {
+    if (graphState.exporting) return;
+    graphState.exporting = true;
+    graphState.version++;
+    changed.Fire();
+    let res = null;
+    try {
+      res = await Server.RpcAsync(
+        RPC_ID,
+        "graphExport",
+        { query: graphState.query, depth: graphState.depth, directory: routed.directory || "" },
+        rpcOptions(),
+      );
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    graphState.exporting = false;
+    if (res && res.ok && payload && payload.ok) {
+      graphState.exportPath = payload.url || payload.path || "";
+      // Prefer the OpenCode in-app browser; fall back to the OS browser.
+      if (graphState.exportPath && !tryOpenInAppBrowser(graphState.exportPath)) {
+        try {
+          await Server.RpcAsync(RPC_ID, "graphOpenExternal", { target: graphState.exportPath }, rpcOptions());
+        } catch (err) {
+          // The URL is still shown in the panel for manual opening.
+        }
+      }
+    } else {
+      Toast.Error("Could not export the 3D graph", rpcErrorText(res));
+    }
+    graphState.version++;
+    changed.Fire();
+  }
+
+  function openGraph() {
+    // Dedicated Graph panel (separate from the Board); the dialog remains
+    // the fallback when there is no session panel to open.
+    if (routed.sessionId) {
+      try {
+        Layout.OpenPanel("graph", { position: "right", size: 440 });
+      } catch (err) {
+        Dialog.Open("graph");
+      }
+    } else {
+      Dialog.Open("graph");
+    }
+    if (!graphState.result) fetchGraph(graphState.query, graphState.depth);
+  }
+
   function bandVersion(view) {
     const s = currentSession();
     const u = s && s.usage ? s.usage : null;
@@ -977,6 +1249,7 @@ export default plugin.defineWindow((ctx) => {
       status.key,
       status.error || "",
       presetBusy || "",
+      bandIsCollapsed() ? "c" : "x",
       routed.key,
       isNarrow() ? "n" : "w",
       s ? s.cost || 0 : "x",
@@ -988,6 +1261,8 @@ export default plugin.defineWindow((ctx) => {
       routed.sessionId ? Math.floor(agentMsFor(routed.sessionId) / 1000) : 0,
       "logo1",
       windowsVersion(data),
+      data && data.autoPreset ? (data.autoPreset.enabled ? "auto:" + data.autoPreset.state + ":" + (data.autoPreset.switches || 0) : "automanual") : "x",
+      data && data.aggregate ? data.aggregate.missedTokens || 0 : 0,
     ].join("|");
   }
 
@@ -1006,6 +1281,7 @@ export default plugin.defineWindow((ctx) => {
     const agentMs = sessionId ? agentMsFor(sessionId) : 0;
     const busy = Boolean(session && session.busy);
     const canCompact = Boolean(sessionId) && Server.CanWrite();
+    const collapsed = bandIsCollapsed();
 
     // Sub lines
     let costSub;
@@ -1043,16 +1319,16 @@ export default plugin.defineWindow((ctx) => {
         w: "full",
         align: "center",
         wrap: true,
-        gap: narrow ? 6 : 10,
-        px: narrow ? 10 : 14,
-        pt: 9,
-        pb: 8,
+        gap: narrow ? 5 : 5,
+        px: narrow ? 10 : 10,
+        pt: 7,
+        pb: 6,
       },
       [
         brandLockup(p, narrow),
         modeTabs(p, preset, presetBusy, choosePreset),
         ui.spacer(),
-        ui.row({ key: "sa-actions", align: "center", gap: 2, shrink: true }, [
+        ui.row({ key: "sa-actions", align: "center", gap: 1, shrink: true }, [
           actionButton(p, {
             key: "copy",
             icon: "copy",
@@ -1068,14 +1344,6 @@ export default plugin.defineWindow((ctx) => {
             helpLabel: "Review savings",
             help: "Review where this session's tokens went and what Token Saver kept out.",
             onPress: () => Dialog.Open("review"),
-          }),
-          actionButton(p, {
-            key: "audit",
-            icon: "shield",
-            label: narrow ? "" : "Audit",
-            helpLabel: "Audit layers",
-            help: "Audit which layers are active in the current mode, with their limits.",
-            onPress: () => Dialog.Open("audit"),
           }),
           actionButton(p, {
             key: "board",
@@ -1098,6 +1366,15 @@ export default plugin.defineWindow((ctx) => {
             disabled: !canCompact,
             onPress: () => runCompact(),
           }),
+          actionButton(p, {
+            key: "graph",
+            icon: "graph",
+            label: narrow ? "" : "Graph",
+            helpLabel: "Graph visualizer",
+            help: "Open the code graph: callers, callees and paths between symbols, with file:line citations.",
+            onPress: () => openGraph(),
+          }),
+          bandToggleButton(p, collapsed),
         ]),
       ],
     );
@@ -1134,6 +1411,29 @@ export default plugin.defineWindow((ctx) => {
       }),
     ]);
 
+    // Collapsed state: one-line brief summary instead of the metric columns.
+    const briefItem = (key, label, value, color, dot) => {
+      const row = [ui.text(label, { size: 10, weight: "semibold", color: p.muted, tracking: 0.7, noWrap: true })];
+      if (dot) row.unshift(ui.box({ w: 6, h: 6, radius: 3, fill: dot }));
+      row.push(ui.text(value, { size: 12.5, weight: "bold", color: color || p.text, tabular: true, noWrap: true }));
+      return ui.row({ key: key, align: "center", gap: 6, shrink: true }, row);
+    };
+    const briefRow = ui.row(
+      { key: "sa-band-brief", w: "full", align: "center", wrap: true, gap: narrow ? 10 : 16, px: narrow ? 10 : 14, pt: 6, pb: 8 },
+      [
+        briefItem("sa-brief-saved", "SAVED", savedValue, savedAccent, data && preset !== "off" ? p.accent : p.faint),
+        briefItem("sa-brief-tokens", "TOKENS", tokensValue),
+        briefItem("sa-brief-cost", "COST", session ? fmtCost(cost) : "—"),
+        briefItem("sa-brief-time", "AGENT TIME", session ? fmtDuration(agentMs) : "—"),
+        data && data.autoPreset && data.autoPreset.enabled
+          ? briefItem("sa-brief-auto", "AUTO", data.autoPreset.state || preset, p.primaryHi)
+          : null,
+        data && data.session && data.session.overridePreset
+          ? briefItem("sa-brief-session", "SESSION", data.session.overridePreset, p.primaryHi)
+          : null,
+      ],
+    );
+
     const windowsRow = data && data.windows
       ? ui.row({ key: "sa-band-windows", w: "full", align: "center", wrap: true, gap: narrow ? 10 : 18, px: narrow ? 10 : 14, pt: 2, pb: 9 }, [
           windowLine(p, data, "h5", "LAST 5H"),
@@ -1163,8 +1463,8 @@ export default plugin.defineWindow((ctx) => {
         ui.box({ key: "sa-band-topline", h: 2, w: "full", gradient: p.topLine, angle: 90, opacity: 0.9 }),
         header,
         ui.box({ key: "sa-band-hairline", h: 1, w: "full", gradient: p.softLine, angle: 90 }),
-        metrics,
-        windowsRow,
+        collapsed ? briefRow : metrics,
+        collapsed ? null : windowsRow,
       ],
     );
   }
@@ -1233,7 +1533,7 @@ export default plugin.defineWindow((ctx) => {
       description: "Where the tokens went and what SoftART kept out of the outbound request.",
     });
     if (!data) {
-      return ui.frame({ w: "full", gap: 12, focusReturn: "sa-band-review" }, [header, offlineCard(p), dialogFooter(p)]);
+      return ui.frame({ w: "full", h: "full", gap: 12, focusReturn: "sa-band-review" }, [header, offlineCard(p), dialogFooter(p)]);
     }
 
     const s = data.session;
@@ -1245,6 +1545,13 @@ export default plugin.defineWindow((ctx) => {
     const optimizer = (sessionId && s ? s.optimizer : data.aggregate && data.aggregate.optimizer) || {};
     const optCalls = sessionId ? cur.optCalls : all.optCalls;
     const schema = data.schema || { tools: 0, savedTokens: 0 };
+
+    const winForRate =
+      data.windows && ((data.windows.m30 && data.windows.m30.cost > 0 && data.windows.m30.tokens > 0 && data.windows.m30) ||
+        (data.windows.w7 && data.windows.w7.cost > 0 && data.windows.w7.tokens > 0 && data.windows.w7) ||
+        (data.windows.h5 && data.windows.h5.cost > 0 && data.windows.h5.tokens > 0 && data.windows.h5) ||
+        null);
+    const usdSaved = winForRate ? (winForRate.cost / winForRate.tokens) * cur.total : 0;
 
     const hero = ui.col(
       {
@@ -1274,7 +1581,8 @@ export default plugin.defineWindow((ctx) => {
           }),
         ]),
         ui.text(
-          "~" + fmtInt(cur.pruneSaved) + " from outbound pruning · ~" + fmtInt(cur.optSaved) + " from in-call compactors · ~" + fmtInt(cur.schema) + " from slimmed tool schemas",
+          "~" + fmtInt(cur.pruneSaved) + " from outbound pruning · ~" + fmtInt(cur.optSaved) + " from in-call compactors · ~" + fmtInt(cur.schema) + " from slimmed tool schemas" +
+            (usdSaved > 0 ? " · ~" + fmtCost(usdSaved) + " kept out at your current usage rate" : ""),
           { size: 11.5, color: p.muted, wrap: true },
         ),
       ],
@@ -1320,6 +1628,12 @@ export default plugin.defineWindow((ctx) => {
       pulseTiles.push(miniStat(p, "tokens", "TOKENS", sess ? fmtTokens(sessionTokens(sess)) : "—"));
       pulseTiles.push(miniStat(p, "turns", "TURNS", turns > 0 ? String(turns) : sess && sess.messages ? sess.messages + " msgs" : "—"));
       pulseTiles.push(miniStat(p, "time", "AGENT TIME", fmtDuration(agentMsFor(sessionId))));
+      const usageNow = sess && sess.usage ? sess.usage : null;
+      if (usageNow && (usageNow.input || 0) + (usageNow.cacheRead || 0) > 0) {
+        pulseTiles.push(
+          miniStat(p, "cache", "CACHE HIT", Math.round(((usageNow.cacheRead || 0) / ((usageNow.input || 0) + (usageNow.cacheRead || 0))) * 100) + "%"),
+        );
+      }
     }
     const pulseSection = sessionId
       ? [sectionTitle(p, "SESSION PULSE", null), ui.row({ key: "sa-pulse", w: "full", gap: 8, wrap: true }, pulseTiles)]
@@ -1351,24 +1665,128 @@ export default plugin.defineWindow((ctx) => {
         ]
       : [];
 
+    // What-if forecast: tokens a stricter preset would likely have pruned.
+    const missed = sessionId && s && Number.isFinite(s.missedTokens) ? s.missedTokens : (data.aggregate && data.aggregate.missedTokens) || 0;
+    const presetNow = activePreset();
+    const forecastCard =
+      missed > 5000
+        ? ui.col({ key: "sa-review-forecast", w: "full", gap: 6, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+            ui.text("WHAT-IF FORECAST", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+            ui.text(
+              presetNow === "ultra"
+                ? "~" + fmtTokens(missed) + " tokens are still being sent that even ultra keeps (recent-turn protection). Compacting frees them."
+                : "~" + fmtTokens(missed) + " tokens are still being sent that ultra would likely prune (1-turn budget + error purge).",
+              { size: 12.5, weight: "medium", color: p.text, tabular: true, wrap: true, w: "full" },
+            ),
+            presetNow !== "ultra"
+              ? ui.row({ gap: 8, align: "center" }, [
+                  ui.button({
+                    key: "sa-forecast-ultra",
+                    text: "Switch to ultra",
+                    variant: "neutral",
+                    size: "small",
+                    help: "Switch Token Saver to the ultra preset",
+                    onPress: () => choosePreset("ultra"),
+                  }),
+                ])
+              : null,
+          ])
+        : null;
+
+    // Auto-preset activity (context-aware mode switching)
+    const auto = data.autoPreset || {};
+    const autoLast = auto.last || (s && s.autoLast) || null;
+    const autoCard = auto.enabled
+      ? ui.col({ key: "sa-review-auto", w: "full", gap: 4, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+          ui.text("AUTO-PRESET", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+          ui.text(
+            "On · currently " + (auto.state || presetNow) + " · " + (auto.switches || 0) + " switch" + (auto.switches === 1 ? "" : "es") +
+              (autoLast ? " · last: " + autoLast.from + " → " + autoLast.to + " (" + fmtAgo(autoLast.at) + ")" : ""),
+            { size: 12.5, weight: "medium", color: p.text, tabular: true, wrap: true, w: "full" },
+          ),
+          ui.text("Steps up with context pressure, down when the transcript shrinks. Manual mode picks always win until auto is re-enabled in Settings.", { size: 11, color: p.muted, wrap: true, w: "full" }),
+        ])
+      : null;
+
+    // Memory digest relevance gate (last injection)
+    const gate = s && s.memoryGate ? s.memoryGate : null;
+    const memoryGateLine =
+      gate && data.features && data.features.memory
+        ? ui.text(
+            "Memory digest last request: injected " + (gate.injected || 0) + " of " + (gate.total || 0) + " record(s)" +
+              (gate.gated ? " (relevance-gated)" : "") + (gate.at ? " · " + fmtAgo(gate.at) : ""),
+            { size: 11, color: p.muted, wrap: true, w: "full" },
+          )
+        : null;
+
+    // Last-request preview: what the previous dispatch actually trimmed
+    const previewRows = (sessionId && s && Array.isArray(s.lastPreview) ? s.lastPreview : []).map((entry, index) =>
+      ui.row({ key: "sa-preview-" + index, w: "full", align: "center", gap: 8 }, [
+        ui.text(entry.label || "output", { size: 11, color: p.textSoft, mono: true, noWrap: true, truncate: true, shrink: true, grow: 1 }),
+        ui.text(entry.reason || "", { size: 10, weight: "semibold", color: p.primaryHi, noWrap: true }),
+        ui.text("~" + fmtTokens(entry.beforeTokens || 0) + " → ~" + fmtTokens(entry.afterTokens || 0), { size: 11, color: p.muted, tabular: true, noWrap: true }),
+      ]),
+    );
+    const previewSection =
+      previewRows.length > 0
+        ? [
+            sectionTitle(p, "LAST REQUEST PREVIEW", null),
+            ui.col({ key: "sa-review-preview", w: "full", gap: 7, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, previewRows),
+          ]
+        : [];
+
+    // Per-session mode override (global preset still applies everywhere else)
+    const sessionOverride = sessionId && s ? s.overridePreset : null;
+    const sessionSection = sessionId
+      ? [
+          sectionTitle(p, "THIS SESSION'S MODE", null),
+          ui.col({ key: "sa-review-session-mode", w: "full", gap: 6, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+            ui.row({ align: "center", gap: 8, wrap: true }, [
+              modeTabs(p, sessionOverride || presetNow, "", (id) => setSessionPresetRpc(id)),
+              sessionOverride
+                ? ui.button({
+                    key: "sa-session-clear",
+                    text: "Use global (" + presetNow + ")",
+                    variant: "ghost",
+                    size: "small",
+                    help: "Remove this session's mode override",
+                    onPress: () => setSessionPresetRpc(null),
+                  })
+                : null,
+            ]),
+            ui.text(
+              sessionOverride
+                ? "This session runs " + sessionOverride + " regardless of the global mode and auto-preset. Stored history stays untouched."
+                : "No override — this session follows the global mode" + (auto.enabled ? " and auto-preset" : "") + ". Pick one to override it for this session only.",
+              { size: 11, color: p.muted, wrap: true, w: "full" },
+            ),
+          ]),
+        ]
+      : [];
+
     const summaryText =
       cur.total > 0
         ? cur.pruned + " output" + (cur.pruned === 1 ? "" : "s") + " pruned and " + optCalls + " optimizer call" + (optCalls === 1 ? "" : "s") + " recorded " + scope + "."
         : "No outbound tokens have been saved " + scope + " yet. The first savings appear after a session has tool output to trim.";
 
-    const body = ui.col({ key: "sa-review-body", w: "full", grow: 1, gap: 11, scrollY: true }, [
+    const body = ui.col({ key: "sa-review-body", w: "full", gap: 12, px: 14, pb: 14 }, [
       hero,
       ui.text(summaryText, { size: 12, color: p.textSoft, wrap: true, w: "full" }),
       sectionTitle(p, "WHERE THE SAVINGS CAME FROM", null),
       reasonsSection,
       sectionTitle(p, "OPTIMIZER LAYERS", ui.text("mode: " + activePreset(), { size: 10.5, color: p.primaryHi, weight: "semibold", noWrap: true, shrink: true })),
       layerSection,
+      memoryGateLine,
       lastCard,
+      ...previewSection,
+      ...sessionSection,
+      forecastCard,
+      autoCard,
       ...winSection,
       ...pulseSection,
       ui.box({ key: "sa-review-end", h: 4, w: "full" }),
     ]);
-    return ui.frame({ key: "sa-review", w: "full", gap: 11, focusReturn: "sa-band-review" }, [header, body, dialogFooter(p)]);
+    return ui.frame({ key: "sa-review", w: "full", h: "full", gap: 11, focusReturn: "sa-band-review" }, [header, body, dialogFooter(p)]);
   }
 
   // -------------------------------------------------------------------------
@@ -1387,6 +1805,9 @@ export default plugin.defineWindow((ctx) => {
     if (f.nav) tips.push("Ask the agent to call code_nav (outline / symbol / refs) before reading whole files — it uses a cached index.");
     if (cfg.shellFilter && cfg.shellFilter.enabled) tips.push("Shell rewrites are conservative: piped, redirected, chained or verbose commands are left untouched.");
     if (data.schema && data.schema.savedTokens > 0) tips.push("Slimmed tool schemas save ~" + fmtTokens(data.schema.savedTokens) + " tokens on every request.");
+    if (data.aggregate && data.aggregate.missedTokens > 10000 && preset !== "ultra") tips.push("~" + fmtTokens(data.aggregate.missedTokens) + " tokens are still being sent that ultra would likely prune — see the what-if forecast in Review.");
+    if (f.diffReads) tips.push("Repeat reads of the same file become one-line placeholders or compact diffs — the full copy stays in context above.");
+    if (data.autoPreset && data.autoPreset.enabled) tips.push("Auto-preset is on: Token Saver steps the mode up as context grows and back down when it shrinks.");
     return tips.slice(0, 4);
   }
 
@@ -1397,7 +1818,7 @@ export default plugin.defineWindow((ctx) => {
       description: "Which layers are active right now, with the limits they use.",
     });
     if (!data) {
-      return ui.frame({ w: "full", gap: 12, focusReturn: "sa-band-audit" }, [header, offlineCard(p), dialogFooter(p)]);
+      return ui.frame({ w: "full", h: "full", gap: 12, focusReturn: "sa-band-audit" }, [header, offlineCard(p), dialogFooter(p)]);
     }
     const cfg = data.config || {};
     const f = data.features || {};
@@ -1456,6 +1877,7 @@ export default plugin.defineWindow((ctx) => {
       ),
       layerRow(p, Boolean(f.slimDescriptions), "Slim tool schemas", f.slimDescriptions ? schema.tools + " tool(s) · ~" + fmtTokens(schema.savedTokens) + " tok" : "off"),
       layerRow(p, Boolean(f.compactReads), "Compact read headers", f.compactReads ? "on" : "off"),
+      layerRow(p, Boolean(f.diffReads), "Diff re-reads", f.diffReads ? "repeat reads · placeholder or +/- diff" : "off"),
       layerRow(p, Boolean(f.compactEdits), "Compact edit results", f.compactEdits ? "on" : "off"),
       layerRow(p, Boolean(f.editLineRanges), "Edit line-range expansion", f.editLineRanges ? "on" : "off"),
       layerRow(p, Boolean(f.shellRewrite), "Shell command rewrites", f.shellRewrite ? "safe rules only" : "off"),
@@ -1465,9 +1887,30 @@ export default plugin.defineWindow((ctx) => {
         "Shell output compaction",
         f.shellCompact ? (shell.maxLines || 0) + " lines / " + fmtTokens(shell.maxChars) + " chars" : "off",
       ),
+      layerRow(p, Boolean(f.failureOnly), "Shell failure-only filter", f.failureOnly ? "failures + summary lines only" : "off"),
       layerRow(p, Boolean(f.nav), "Code navigation tool (code_nav)", f.nav ? "on" : "off"),
       layerRow(p, Boolean(f.memory), "Project memory tool (memory)", f.memory ? (data.memoryRecords || 0) + " record(s)" : "off"),
-      layerRow(p, Boolean(f.memory && mem.injectDigest), "Memory digest in system prompt", f.memory && mem.injectDigest ? "up to " + (mem.maxDigestItems || 0) + " item(s)" : "off"),
+      layerRow(
+        p,
+        Boolean(f.memory && mem.injectDigest),
+        "Memory digest in system prompt",
+        f.memory && mem.injectDigest ? (f.relevanceGate ? "relevant-only · up to " : "up to ") + (mem.maxDigestItems || 0) + " item(s)" : "off",
+      ),
+      layerRow(p, Boolean(f.cacheStablePrefix), "Cache-stable system prefix", f.cacheStablePrefix ? "on · deduped, volatile parts last" : "off"),
+      layerRow(
+        p,
+        Boolean(data.autoPreset && data.autoPreset.enabled),
+        "Context-aware auto-preset",
+        data.autoPreset && data.autoPreset.enabled
+          ? "on · currently " + preset + " · " + (data.autoPreset.switches || 0) + " switch(es)"
+          : "off",
+      ),
+      layerRow(
+        p,
+        (data.excludedPaths || []).length > 0,
+        "Exclude rules (prune hardest)",
+        (data.excludedPaths || []).length > 0 ? (data.excludedPaths || []).length + " rule(s): " + (data.excludedPaths || []).join(", ") : "none",
+      ),
     ];
     const layerCard = ui.col(
       {
@@ -1498,7 +1941,7 @@ export default plugin.defineWindow((ctx) => {
       ]),
     );
 
-    const body = ui.col({ key: "sa-audit-body", w: "full", grow: 1, gap: 11, scrollY: true }, [
+    const body = ui.col({ key: "sa-audit-body", w: "full", gap: 12, px: 14, pb: 14 }, [
       modeCard,
       sectionTitle(p, "LAYERS IN THIS MODE", null),
       layerCard,
@@ -1508,7 +1951,7 @@ export default plugin.defineWindow((ctx) => {
       tips.length ? ui.col({ key: "sa-tips", w: "full", gap: 6 }, tipRows) : null,
       ui.box({ key: "sa-audit-end", h: 4, w: "full" }),
     ]);
-    return ui.frame({ key: "sa-audit", w: "full", gap: 11, focusReturn: "sa-band-audit" }, [header, body, dialogFooter(p)]);
+    return ui.frame({ key: "sa-audit", w: "full", h: "full", gap: 11, focusReturn: "sa-band-audit" }, [header, body, dialogFooter(p)]);
   }
 
   // -------------------------------------------------------------------------
@@ -1562,7 +2005,437 @@ export default plugin.defineWindow((ctx) => {
       windowsVersion(status.data),
       status.fetchedAt ? 1 : 0,
       isNarrow() ? "n" : "w",
+      status.data && status.data.autoPreset ? (status.data.autoPreset.enabled ? "auto:" + status.data.autoPreset.state + ":" + (status.data.autoPreset.switches || 0) : "automanual") : "x",
+      status.data && status.data.aggregate ? status.data.aggregate.missedTokens || 0 : 0,
+      status.data && Array.isArray(status.data.activity)
+        ? status.data.activity.length + ":" + ((status.data.activity[0] || {}).at || 0)
+        : "x",
     ].join("|");
+  }
+
+  function buildGraph(view, p) {
+    const header = ui.dialogHeader({
+      title: "Graph Visualizer",
+      description: "Callers, callees and paths across the indexed workspace — click any node to re-center.",
+    });
+    const result = graphState.result;
+    const center = result && result.center ? result.center : null;
+    const baseOf = (path) => String(path || "").split("/").pop() || String(path || "");
+    const shortPath = (path) => {
+      const parts = String(path || "").split("/").filter(Boolean);
+      return parts.length > 2 ? parts.slice(-2).join("/") : String(path || "");
+    };
+    const labelOf = (id) => {
+      const s = String(id || "");
+      const i = s.lastIndexOf(":");
+      const name = i > 0 ? s.slice(i + 1) : s;
+      return name.split("/").pop() || s;
+    };
+
+    const depthRow = ui.row({ key: "sa-graph-depth", align: "center", gap: 6, wrap: true }, [
+      ui.text("DEPTH", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+      ...[1, 2, 3].map((d) =>
+        ui.button({
+          key: "sa-graph-depth-" + d,
+          text: String(d),
+          variant: graphState.depth === d ? "neutral" : "ghost",
+          size: "small",
+          help: "Graph neighborhood depth " + d,
+          onPress: () => fetchGraph(graphState.query, d),
+        }),
+      ),
+      graphState.loading ? ui.text("querying graph…", { size: 11, color: p.muted }) : null,
+    ]);
+
+    const hubRow =
+      result && Array.isArray(result.hubs) && result.hubs.length > 0
+        ? ui.row({ key: "sa-graph-hubs", align: "center", gap: 6, wrap: true }, [
+            ui.text("HUBS", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+            ...result.hubs.slice(0, 6).map((hub) =>
+              ui.button({
+                key: "sa-graph-hub-" + hub.id,
+                text: hub.label + " · " + baseOf(hub.id.slice(0, Math.max(0, hub.id.lastIndexOf(":")))),
+                variant: "ghost",
+                size: "small",
+                help: "Center the graph on " + hub.id + " (" + hub.degree + " edges)",
+                onPress: () => fetchGraph(hub.id, graphState.depth),
+              }),
+            ),
+          ])
+        : null;
+
+    // Branching tree-graph inside the popup: directed caller/callee trees
+    // with connector glyphs and confidence dots (green EXTRACTED, amber
+    // AMBIGUOUS). The host GUI has no canvas, so this is the graph rendering.
+    const nodeById = {};
+    ((result && result.nodes) || []).forEach((n) => {
+      nodeById[n.id] = n;
+    });
+    if (center && !nodeById[center.id]) nodeById[center.id] = center;
+    const outOf = {};
+    const inOf = {};
+    ((result && result.edges) || []).forEach((e) => {
+      if (!outOf[e.from]) outOf[e.from] = [];
+      if (!inOf[e.to]) inOf[e.to] = [];
+      outOf[e.from].push(e);
+      inOf[e.to].push(e);
+    });
+    const treeNodeRow = (node, prefix, isLast, edge, rowKey) =>
+      ui.row({ key: rowKey, align: "start", gap: 4, w: "full", shrink: true }, [
+        ui.text(prefix + (isLast ? "└─ " : "├─ "), { size: 11, color: p.faint, mono: true, noWrap: true, shrink: true }),
+        ui.box({ w: 6, h: 6, radius: 3, mt: 7, shrink: true, fill: edge && edge.confidence === "AMBIGUOUS" ? "#f59e0b" : p.accent }),
+        ui.col({ gap: 0, grow: 1, shrink: true }, [
+          ui.button({
+            key: "sa-graph-treenode-" + node.id + "-" + rowKey,
+            text: node.label,
+            variant: "ghost",
+            size: "small",
+            help: node.path + ":" + node.line + " [" + (edge ? edge.confidence : "EXTRACTED") + "] — click to center",
+            onPress: () => fetchGraph(node.id, graphState.depth),
+          }),
+          ui.text(baseOf(node.path), { size: 9.5, color: p.faint, mono: true, noWrap: true, truncate: true, shrink: true, w: "full" }),
+        ]),
+      ]);
+    const buildTreeRows = (dir) => {
+      if (!center) return [];
+      const rows = [];
+      const seen = new Set([center.id]);
+      const walk = (id, prefix, depth) => {
+        const edges = (dir === "out" ? outOf[id] : inOf[id]) || [];
+        const childIds = [];
+        const seenChild = new Set();
+        for (const e of edges) {
+          const cid = dir === "out" ? e.to : e.from;
+          if (seen.has(cid) || seenChild.has(cid)) continue;
+          seenChild.add(cid);
+          childIds.push(cid);
+        }
+        childIds.slice(0, 6).forEach((cid, idx) => {
+          const node = nodeById[cid];
+          if (!node) return;
+          seen.add(cid);
+          const edge = edges.find((e) => (dir === "out" ? e.to : e.from) === cid);
+          const last = idx === Math.min(childIds.length, 6) - 1;
+          rows.push(treeNodeRow(node, prefix, last, edge, "sa-tree-" + dir + "-" + rows.length));
+          if (depth < graphState.depth) walk(cid, prefix + (last ? "   " : "│  "), depth + 1);
+        });
+        if (childIds.length > 6) {
+          rows.push(
+            ui.text(prefix + "└─ +" + (childIds.length - 6) + " more", {
+              key: "sa-tree-more-" + dir + "-" + rows.length,
+              size: 10,
+              color: p.faint,
+              mono: true,
+            }),
+          );
+        }
+      };
+      walk(center.id, "", 1);
+      return rows;
+    };
+    const treeColumn = (title, dir) => {
+      const direct = dir === "out" ? (result.callees || []) : (result.callers || []);
+      const rows = buildTreeRows(dir);
+      const capped = rows.slice(0, 28);
+      if (rows.length > 28) {
+        capped.push(
+          ui.text("+" + (rows.length - 28) + " more node(s) — re-center to explore", {
+            key: "sa-tree-cap-" + dir,
+            size: 10,
+            color: p.faint,
+          }),
+        );
+      }
+      return ui.col({ gap: 5, grow: 1, shrink: true, minW: 125 }, [
+        ui.text(title + " (" + direct.length + ")", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+        ...(capped.length > 0 ? capped : [ui.text("none", { size: 11.5, color: p.faint })]),
+      ]);
+    };
+
+    const columns = center
+      ? ui.row({ key: "sa-graph-cols", w: "full", align: "start", gap: 6 }, [
+          treeColumn("CALLERS", "in"),
+          ui.text("→", { size: 16, weight: "bold", color: p.primaryHi, mt: 26 }),
+          ui.col(
+            {
+              key: "sa-graph-center",
+              w: 168,
+              shrink: true,
+              gap: 3,
+              pad: 12,
+              radius: 14,
+              gradient: p.heroGradient,
+              angle: 135,
+              border: p.primaryLine,
+              borderWidth: 1,
+              mt: 18,
+            },
+            [
+              ui.text(center.label, { size: 15, weight: "bold", color: p.text, wrap: true }),
+              ui.text(shortPath(center.path) + (center.line ? ":" + center.line : ""), { size: 10, color: p.muted, mono: true, wrap: true }),
+              ui.text(
+                center.kind + " · " + ((result.callers || []).length + (result.callees || []).length) + " direct edge(s)",
+                { size: 10.5, color: p.primaryHi, weight: "semibold" },
+              ),
+            ],
+          ),
+          ui.text("→", { size: 16, weight: "bold", color: p.primaryHi, mt: 26 }),
+          treeColumn("CALLEES", "out"),
+        ])
+      : null;
+
+    // Evidence with short citations (basename:line) and duplicate hops collapsed.
+    const evidenceLines = (() => {
+      if (!result) return [];
+      const head = center
+        ? [
+            "Graph around " + center.label + " (" + shortPath(center.path) + (center.line ? ":" + center.line : "") + ") — depth " + graphState.depth +
+              ": " + ((result.stats && result.stats.nodes) || "?") + " node(s), " + ((result.stats && result.stats.edges) || "?") + " edge(s)",
+          ]
+        : [];
+      const seen = new Set();
+      const body = [];
+      for (const edge of result.edges || []) {
+        const line = "  " + labelOf(edge.from) + " -> " + labelOf(edge.to) + " " + baseOf(edge.file) + ":" + edge.line + " [" + edge.confidence + "]";
+        if (seen.has(line)) continue;
+        seen.add(line);
+        body.push(line);
+        if (body.length >= 60) break;
+      }
+      return body.length > 0 ? [...head, ...body] : result.lines || [];
+    })();
+    const linesCard =
+      evidenceLines.length > 0
+        ? ui.col({ key: "sa-graph-lines", w: "full", gap: 5, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+            ui.text("GRAPH EVIDENCE", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+            ...evidenceLines.map((line, index) => ui.text(line, { size: 11, color: p.textSoft, mono: true, wrap: true, w: "full" })),
+          ])
+        : null;
+
+    const exportRow = ui.row({ key: "sa-graph-export", align: "center", gap: 8, wrap: true }, [
+      ui.button({
+        key: "sa-graph-3d",
+        text: graphState.exporting ? "Building 3D…" : "Interactive 3D view",
+        icon: "graph",
+        variant: "neutral",
+        size: "small",
+        help: "Generate an interactive 3D graph page (Three.js) for this workspace and save it to open in your browser",
+        onPress: () => exportGraphRpc(),
+      }),
+      graphState.exportPath
+        ? ui.text(
+            (graphState.exportPath.startsWith("http") ? "Open: " : "Saved to: ") + graphState.exportPath,
+            { size: 10.5, color: p.muted, mono: true, wrap: true },
+          )
+        : ui.text("Serves the 3D graph locally in memory (nothing written to disk) and opens it in your default browser.", { size: 10.5, color: p.faint, wrap: true }),
+    ]);
+
+    const bodyChildren = [
+      depthRow,
+      exportRow,
+      hubRow,
+      graphState.error ? ui.text(graphState.error, { size: 12, color: p.danger, wrap: true }) : null,
+      !result && !graphState.loading ? ui.text("Loading the workspace graph…", { size: 12, color: p.muted }) : null,
+      columns,
+      linesCard,
+    ];
+    const body = ui.col({ key: "sa-graph-body", w: "full", gap: 12, px: 14, pb: 14 }, bodyChildren);
+    return ui.frame({ key: "sa-graph", w: "full", h: "full", gap: 11, focusReturn: "sa-act-graph" }, [header, body, dialogFooter(p)]);
+  }
+
+  // Shared tree rows for the board's stacked graph section.
+  function graphTreeRows(p, dir) {
+    const result = graphState.result;
+    const center = result && result.center ? result.center : null;
+    if (!result || !center) return [];
+    const nodeById = {};
+    (result.nodes || []).forEach((n) => {
+      nodeById[n.id] = n;
+    });
+    if (!nodeById[center.id]) nodeById[center.id] = center;
+    const outOf = {};
+    const inOf = {};
+    (result.edges || []).forEach((e) => {
+      if (!outOf[e.from]) outOf[e.from] = [];
+      if (!inOf[e.to]) inOf[e.to] = [];
+      outOf[e.from].push(e);
+      inOf[e.to].push(e);
+    });
+    const rows = [];
+    const seen = new Set([center.id]);
+    const walk = (id, prefix, depth) => {
+      const edges = (dir === "out" ? outOf[id] : inOf[id]) || [];
+      const childIds = [];
+      const seenChild = new Set();
+      for (const e of edges) {
+        const cid = dir === "out" ? e.to : e.from;
+        if (seen.has(cid) || seenChild.has(cid)) continue;
+        seenChild.add(cid);
+        childIds.push(cid);
+      }
+      childIds.slice(0, 6).forEach((cid, idx) => {
+        const node = nodeById[cid];
+        if (!node) return;
+        seen.add(cid);
+        const edge = edges.find((e) => (dir === "out" ? e.to : e.from) === cid);
+        const last = idx === Math.min(childIds.length, 6) - 1;
+        rows.push(
+          ui.row({ key: "sa-board-tree-" + dir + "-" + rows.length, align: "start", gap: 4, w: "full", shrink: true }, [
+            ui.text(prefix + (last ? "└─ " : "├─ "), { size: 11, color: p.faint, mono: true, noWrap: true, shrink: true }),
+            ui.box({ w: 6, h: 6, radius: 3, mt: 7, shrink: true, fill: edge && edge.confidence === "AMBIGUOUS" ? "#f59e0b" : p.accent }),
+            ui.col({ gap: 0, grow: 1, shrink: true }, [
+              ui.button({
+                key: "sa-board-treenode-" + node.id + "-" + rows.length,
+                text: node.label,
+                variant: "ghost",
+                size: "small",
+                help: node.path + ":" + node.line + " [" + (edge ? edge.confidence : "EXTRACTED") + "] — click to center",
+                onPress: () => fetchGraph(node.id, graphState.depth),
+              }),
+              ui.text(baseOfPath(node.path), { size: 9.5, color: p.faint, mono: true, noWrap: true, truncate: true, shrink: true, w: "full" }),
+            ]),
+          ]),
+        );
+        if (depth < graphState.depth) walk(cid, prefix + (last ? "   " : "│  "), depth + 1);
+      });
+    };
+    walk(center.id, "", 1);
+    return rows;
+  }
+
+  function baseOfPath(path) {
+    return String(path || "").split("/").pop() || String(path || "");
+  }
+
+  function graphPanelSection(p) {
+    const result = graphState.result;
+    const center = result && result.center ? result.center : null;
+    const child = [];
+    child.push(
+      ui.row({ key: "sa-board-graph-controls", align: "center", gap: 6, wrap: true }, [
+        ui.text("DEPTH", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+        ...[1, 2, 3].map((d) =>
+          ui.button({
+            key: "sa-board-graph-depth-" + d,
+            text: String(d),
+            variant: graphState.depth === d ? "neutral" : "ghost",
+            size: "small",
+            help: "Graph neighborhood depth " + d,
+            onPress: () => fetchGraph(graphState.query, d),
+          }),
+        ),
+        ui.button({
+          key: "sa-board-graph-3d",
+          text: graphState.exporting ? "Building 3D…" : "Interactive 3D",
+          icon: "graph",
+          variant: "neutral",
+          size: "small",
+          help: "Generate an interactive 3D graph page (Three.js) to open in your browser",
+          onPress: () => exportGraphRpc(),
+        }),
+        graphState.loading ? ui.text("querying graph…", { size: 11, color: p.muted }) : null,
+      ]),
+    );
+    if (graphState.exportPath) {
+      child.push(
+        ui.text((graphState.exportPath.startsWith("http") ? "Open: " : "3D saved to: ") + graphState.exportPath, {
+          key: "sa-board-graph-exportpath",
+          size: 10,
+          color: p.faint,
+          mono: true,
+          wrap: true,
+        }),
+      );
+    }
+    if (graphState.error) {
+      child.push(ui.text(graphState.error, { key: "sa-board-graph-error", size: 11.5, color: p.danger, wrap: true }));
+    }
+    if (!center) {
+      child.push(
+        ui.text(
+          graphState.loading ? "Querying the workspace graph…" : "No graph yet — open Graph in the band or click a hub node: callers/callees tree of your workspace code graph appears here.",
+          { key: "sa-board-graph-empty", size: 11.5, color: p.muted, wrap: true },
+        ),
+      );
+      return ui.col({ key: "sa-board-graph", w: "full", gap: 8 }, child);
+    }
+    if (Array.isArray(result.hubs) && result.hubs.length > 0) {
+      child.push(
+        ui.row({ key: "sa-graph-panel-hubs", align: "center", gap: 6, wrap: true }, [
+          ui.text("HUBS", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+          ...result.hubs.slice(0, 6).map((hub) =>
+            ui.button({
+              key: "sa-graph-panel-hub-" + hub.id,
+              text: hub.label + " · " + baseOfPath(hub.id.slice(0, Math.max(0, hub.id.lastIndexOf(":")))),
+              variant: "ghost",
+              size: "small",
+              help: "Center the graph on " + hub.id + " (" + hub.degree + " edges)",
+              onPress: () => fetchGraph(hub.id, graphState.depth),
+            }),
+          ),
+        ]),
+      );
+    }
+    child.push(
+      ui.row({ key: "sa-board-graph-centerrow", w: "full", justify: "center" }, [
+        ui.col(
+          { key: "sa-board-graph-center", w: 240, gap: 3, pad: 12, radius: 14, gradient: p.heroGradient, angle: 135, border: p.primaryLine, borderWidth: 1 },
+          [
+            ui.text(center.label, { size: 15, weight: "bold", color: p.text, wrap: true }),
+            ui.text(shortPathOf(center.path) + (center.line ? ":" + center.line : ""), { size: 10, color: p.muted, mono: true, wrap: true }),
+            ui.text(
+              center.kind + " · " + ((result.callers || []).length + (result.callees || []).length) + " direct edge(s)",
+              { size: 10.5, color: p.primaryHi, weight: "semibold" },
+            ),
+          ],
+        ),
+      ]),
+    );
+    const callerRows = graphTreeRows(p, "in").slice(0, 24);
+    const calleeRows = graphTreeRows(p, "out").slice(0, 24);
+    child.push(
+      ui.col({ key: "sa-board-graph-callers", w: "full", gap: 5 }, [
+        ui.text("CALLERS (" + ((result.callers || []).length) + ")", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+        ...(callerRows.length > 0 ? callerRows : [ui.text("none", { size: 11.5, color: p.faint })]),
+      ]),
+    );
+    child.push(
+      ui.col({ key: "sa-board-graph-callees", w: "full", gap: 5 }, [
+        ui.text("CALLEES (" + ((result.callees || []).length) + ")", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+        ...(calleeRows.length > 0 ? calleeRows : [ui.text("none", { size: 11.5, color: p.faint })]),
+      ]),
+    );
+    const seenEvidence = new Set();
+    const evidenceRows = [];
+    for (const e of result.edges || []) {
+      const line =
+        "  " + labelOfId(e.from) + " -> " + labelOfId(e.to) + " " + baseOfPath(e.file) + ":" + e.line + " [" + e.confidence + "]";
+      if (seenEvidence.has(line)) continue;
+      seenEvidence.add(line);
+      evidenceRows.push(ui.text(line, { key: "sa-graph-panel-ev-" + evidenceRows.length, size: 11, color: p.textSoft, mono: true, wrap: true, w: "full" }));
+      if (evidenceRows.length >= 30) break;
+    }
+    if (evidenceRows.length > 0) {
+      child.push(
+        ui.col({ key: "sa-graph-panel-evidence", w: "full", gap: 5, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+          ui.text("GRAPH EVIDENCE", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+          ...evidenceRows,
+        ]),
+      );
+    }
+    return ui.col({ key: "sa-board-graph", w: "full", gap: 10 }, child);
+  }
+
+  function labelOfId(id) {
+    const s = String(id || "");
+    const i = s.lastIndexOf(":");
+    const name = i > 0 ? s.slice(i + 1) : s;
+    return name.split("/").pop() || s;
+  }
+
+  function shortPathOf(path) {
+    const parts = String(path || "").split("/").filter(Boolean);
+    return parts.length > 2 ? parts.slice(-2).join("/") : String(path || "");
   }
 
   function buildBoard(view, p) {
@@ -1666,7 +2539,10 @@ export default plugin.defineWindow((ctx) => {
         ui.text("MODE", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
         modeTabs(p, preset, presetBusy, choosePreset),
         ui.spacer(),
-        ui.text(preset === "off" ? "paused" : "saving", { size: 11, weight: "medium", color: preset === "off" ? p.muted : p.accent, noWrap: true, truncate: true, shrink: true }),
+        ui.text(
+          preset === "off" ? "paused" : "saving" + (data.autoPreset && data.autoPreset.enabled ? " · auto: " + (data.autoPreset.state || preset) : ""),
+          { size: 11, weight: "medium", color: preset === "off" ? p.muted : p.accent, noWrap: true, truncate: true, shrink: true },
+        ),
       ],
     );
 
@@ -1675,6 +2551,27 @@ export default plugin.defineWindow((ctx) => {
       boardTile(p, "optcalls", "OPTIMIZER CALLS", String(all.optCalls), "~" + fmtTokens(all.optSaved) + " tokens in-call"),
       boardTile(p, "schema", "SCHEMAS SLIMMED", String(schema.tools || 0), schema.savedTokens ? "~" + fmtTokens(schema.savedTokens) + " tokens / request" : "every request"),
       boardTile(p, "memory", "MEMORY RECORDS", String(data.memoryRecords || 0), "saved for this project"),
+      boardTile(
+        p,
+        "diff",
+        "DIFF RE-READS",
+        String((agg.optimizer && agg.optimizer.diffRead) || 0),
+        (data.autoPreset && data.autoPreset.enabled ? "auto: " + (data.autoPreset.state || preset) + " · " : "") + (agg.missedTokens > 5000 ? "~" + fmtTokens(agg.missedTokens) + " more prunable" : "repeat reads as diffs"),
+      ),
+      boardTile(
+        p,
+        "cache",
+        "CACHE HIT",
+        (() => {
+          const u = sessionId && currentSession() && currentSession().usage ? currentSession().usage : null;
+          const denom = u ? (u.input || 0) + (u.cacheRead || 0) : 0;
+          return u && denom > 0 ? Math.round(((u.cacheRead || 0) / denom) * 100) + "%" : "—";
+        })(),
+        (() => {
+          const u = sessionId && currentSession() && currentSession().usage ? currentSession().usage : null;
+          return u && (u.cacheRead || 0) > 0 ? "~" + fmtTokens(u.cacheRead) + " tok served from cache" : "prompt-cache share, this session";
+        })(),
+      ),
     ]);
 
     const winTiles = data.windows
@@ -1719,6 +2616,36 @@ export default plugin.defineWindow((ctx) => {
         ? ui.col({ key: "sa-board-reasons", w: "full", gap: 9 }, reasonBars)
         : hintCard(p, "No outbound outputs have been pruned yet. Dedupe, superseded reads, error purge and the budget trim land here.");
 
+    // Live activity feed: what each feature just did, newest first
+    const activity = Array.isArray(data.activity) ? data.activity : [];
+    const activityRows = activity.map((entry, index) =>
+      ui.row({ key: "sa-activity-" + index + "-" + (entry.at || 0), w: "full", align: "start", gap: 8 }, [
+        ui.box({ w: 6, h: 6, radius: 3, mt: 5, fill: p.accent, shrink: true }),
+        ui.col({ gap: 0, grow: 1, shrink: true }, [
+          ui.row({ align: "center", gap: 6, wrap: true }, [
+            ui.text(entry.title || entry.kind || "activity", { size: 11.5, weight: "semibold", color: p.text }),
+            entry.detail
+              ? ui.text(entry.detail, { size: 11, color: p.muted, mono: entry.kind === "diffRead" || entry.kind === "shell", wrap: true })
+              : null,
+          ]),
+          ui.text(fmtAgo(entry.at), { size: 10, color: p.faint }),
+        ]),
+        entry.savedTokens > 0
+          ? ui.text("~" + fmtTokens(entry.savedTokens) + " tok", { size: 11, weight: "bold", color: p.accent, tabular: true, noWrap: true })
+          : null,
+      ]),
+    );
+    const activitySection =
+      activityRows.length > 0
+        ? ui.col(
+            { key: "sa-board-activity", w: "full", gap: 9, pad: 11, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 },
+            activityRows,
+          )
+        : hintCard(
+            p,
+            "Nothing recorded yet. After your next message, watch diff re-reads, prunes, memory-gate decisions, auto-preset switches, exclude-rule hits and cache dedupes appear here live.",
+          );
+
     // Recent sessions
     const recent = Array.isArray(data.recent) ? data.recent : [];
     const recentSection =
@@ -1737,6 +2664,8 @@ export default plugin.defineWindow((ctx) => {
       layerSection,
       sectionTitle(p, "BY STRATEGY", null),
       reasonSection,
+      sectionTitle(p, "LIVE ACTIVITY", ui.text("what Token Saver is doing right now", { size: 10.5, color: p.faint })),
+      activitySection,
       sectionTitle(p, "RECENT SESSIONS", ui.text(fmtAgo(status.fetchedAt), { size: 10.5, color: p.faint })),
       recentSection,
       ui.text("Only outbound requests are rewritten. Stored history, tool-result pairing and native compaction stay intact.", {
@@ -1780,7 +2709,7 @@ export default plugin.defineWindow((ctx) => {
       const p = paletteFor(view);
       const version = [
         view && view.dark === false ? "l" : "d",
-        "review-3",
+        "review-6",
         status.version,
         status.error || "",
         routed.key,
@@ -1800,13 +2729,24 @@ export default plugin.defineWindow((ctx) => {
       const p = paletteFor(view);
       const version = [
         view && view.dark === false ? "l" : "d",
-        "audit-3",
+        "audit-6",
         status.version,
         status.error || "",
         routed.key,
         presetBusy || "",
       ].join("|");
       return view.Memo("softart-token-saver-audit", version, () => buildAudit(view, p));
+    },
+  });
+
+  ctx.AddDialog({
+    id: "graph",
+    title: "Graph Visualizer",
+    size: "medium",
+    render: (view) => {
+      const p = paletteFor(view);
+      const version = [view && view.dark === false ? "l" : "d", "graph-5", graphState.version, routed.key].join("|");
+      return view.Memo("softart-token-saver-graph", version, () => buildGraph(view, p));
     },
   });
 
@@ -1824,6 +2764,32 @@ export default plugin.defineWindow((ctx) => {
     },
     onFocus: (props) => {
       if (props && props.sessionId) refreshStatusNow(props.sessionId);
+    },
+  });
+
+  ctx.AddPanel({
+    id: "graph",
+    title: "Graph Visualizer",
+    description: "Code graph — callers, callees and cited paths across the indexed workspace, plus interactive 3D export",
+    icon: "graph",
+    order: 41,
+    render: (view, props) => {
+      const p = paletteFor(view);
+      prepare(props.sessionId || "", props.directory || "", routed.server || undefined, false);
+      const version = [view && view.dark === false ? "l" : "d", "graph-panel-1", graphState.version, routed.key].join("|");
+      return view.Memo("softart-token-saver-graph-panel", version, () =>
+        ui.col({ key: "sa-graph-panel-root", w: "full", h: "full", gap: 12, pad: 14, scrollY: true }, [
+          ui.text("Graph Visualizer", { size: 17, weight: "bold", color: p.text }),
+          ui.text(
+            "Callers, callees and cited paths across the indexed workspace. Click any node to re-center; use Interactive 3D for orbit/zoom in your browser.",
+            { size: 11.5, color: p.muted, wrap: true },
+          ),
+          graphPanelSection(p),
+        ]),
+      );
+    },
+    onFocus: (props) => {
+      if (!graphState.result) fetchGraph(graphState.query, graphState.depth);
     },
   });
 
@@ -1864,6 +2830,92 @@ export default plugin.defineWindow((ctx) => {
           data.memoryRecords ? ui.text("Project memory: " + data.memoryRecords + " record(s) in this workspace.", { size: 11.5, color: p.muted }) : null,
         ]),
       );
+
+      const autoOn = Boolean(data.autoPreset && data.autoPreset.enabled);
+      rows.push(
+        ui.col({ key: "sa-set-auto", w: "full", gap: 6, mt: 6 }, [
+          ui.text("Auto-preset", { size: 12, weight: "semibold", color: p.text }),
+          ui.text(
+            "Steps the mode up with context pressure (lite · full · ultra) and back down when the transcript shrinks. Manual picks in the band switch it off until re-enabled here." +
+              (autoOn ? " Currently: " + ((data.autoPreset && data.autoPreset.state) || preset) + " · " + ((data.autoPreset && data.autoPreset.switches) || 0) + " switch(es) this server." : ""),
+            { size: 11.5, color: p.muted, wrap: true },
+          ),
+          ui.button({
+            key: "sa-set-auto-toggle",
+            text: autoOn ? "Auto-preset: on" : "Auto-preset: off",
+            variant: autoOn ? "neutral" : "ghost",
+            size: "small",
+            help: autoOn ? "Disable context-aware auto-preset" : "Enable context-aware auto-preset",
+            onPress: () => setAutoPresetRpc(!autoOn),
+          }),
+        ]),
+      );
+
+      const guardrail = Number(data.guardrailMonthlyUsd) || 0;
+      const guardrailOptions = [0, 10, 25, 50, 100, 250];
+      const spent30 = data.windows && data.windows.m30 ? Number(data.windows.m30.cost) || 0 : 0;
+      rows.push(
+        ui.col({ key: "sa-set-guardrail", w: "full", gap: 6, mt: 6 }, [
+          ui.text("Spend guardrail (30 days)", { size: 12, weight: "semibold", color: p.text }),
+          ui.text(
+            "Toast once when 30-day spend crosses the limit. Currently $" + spent30.toFixed(2) + " spent" +
+              (guardrail > 0 ? " · limit $" + guardrail : " · no limit set") +
+              ".",
+            { size: 11.5, color: p.muted, wrap: true },
+          ),
+          ui.button({
+            key: "sa-set-guardrail-cycle",
+            text: guardrail > 0 ? "Guardrail: $" + guardrail + " — tap to change" : "Guardrail: off — tap to set $10",
+            variant: guardrail > 0 ? "neutral" : "ghost",
+            size: "small",
+            help: "Cycle the 30-day spend guardrail: off, $10, $25, $50, $100, $250",
+            onPress: () => {
+              const idx = guardrailOptions.indexOf(guardrail);
+              setGuardrailRpc(guardrailOptions[(idx + 1) % guardrailOptions.length]);
+            },
+          }),
+        ]),
+      );
+
+      const excluded = Array.isArray(data.excludedPaths) ? data.excludedPaths : [];
+      const commonExcludes = ["*.log", "node_modules/**", "**/*.lock", "dist/**"].filter((pattern) => excluded.indexOf(pattern) < 0);
+      const excludeRows = excluded.map((pattern, index) =>
+        ui.row({ key: "sa-exclude-" + index, w: "full", align: "center", gap: 8 }, [
+          ui.text(pattern, { size: 11.5, color: p.textSoft, mono: true, noWrap: true, truncate: true, shrink: true, grow: 1 }),
+          ui.button({
+            key: "sa-exclude-remove-" + index,
+            text: "Remove",
+            variant: "ghost",
+            size: "small",
+            help: "Stop pruning hardest for " + pattern,
+            onPress: () => setExcludedPathsRpc(excluded.filter((item) => item !== pattern)),
+          }),
+        ]),
+      );
+      rows.push(
+        ui.col({ key: "sa-set-exclude", w: "full", gap: 6, mt: 6 }, [
+          ui.text("Exclude rules — prune hardest", { size: 12, weight: "semibold", color: p.text }),
+          ui.text("Tool outputs under these paths/globs are pruned first, at any age. Saved for every workspace.", {
+            size: 11.5,
+            color: p.muted,
+            wrap: true,
+          }),
+          ...(excludeRows.length ? excludeRows : [ui.text("No exclude rules yet.", { size: 11.5, color: p.faint })]),
+          ui.row(
+            { key: "sa-exclude-add", w: "full", align: "center", gap: 6, wrap: true },
+            commonExcludes.map((pattern) =>
+              ui.button({
+                key: "sa-exclude-add-" + pattern,
+                text: "+ " + pattern,
+                variant: "ghost",
+                size: "small",
+                help: "Add exclude rule " + pattern,
+                onPress: () => setExcludedPathsRpc(excluded.concat([pattern])),
+              }),
+            ),
+          ),
+        ]),
+      );
     } else if (status.error) {
       rows.push(offlineCard(p));
     }
@@ -1887,10 +2939,19 @@ export default plugin.defineWindow((ctx) => {
           help: "Open the Savings board side panel in the current session",
           onPress: () => openBoard(),
         }),
+        ui.button({
+          key: "sa-set-audit",
+          text: "Audit layers",
+          icon: "shield",
+          variant: "ghost",
+          size: "small",
+          help: "Audit which layers are active in the current mode, with their limits",
+          onPress: () => Dialog.Open("audit"),
+        }),
       ]),
     );
     rows.push(
-      ui.text("SoftART Token Saver v" + PLUGIN_VERSION + " — only outbound requests are modified; stored history and tool pairing stay intact. Full layer list: open Audit from the band above the composer.", {
+      ui.text("SoftART Token Saver v" + PLUGIN_VERSION + " — only outbound requests are modified; stored history and tool pairing stay intact. Full layer list: use Audit layers on this page.", {
         size: 10.5,
         color: p.faint,
         wrap: true,
@@ -1915,6 +2976,10 @@ export default plugin.defineWindow((ctx) => {
         status.error || "",
         presetBusy || "",
         windowsVersion(status.data),
+        status.data && status.data.autoPreset ? (status.data.autoPreset.enabled ? "auto:" + status.data.autoPreset.state + ":" + (status.data.autoPreset.switches || 0) : "automanual") : "x",
+        status.data && Array.isArray(status.data.excludedPaths) ? status.data.excludedPaths.join(",") : "x",
+        status.data ? status.data.guardrailMonthlyUsd || 0 : 0,
+        status.data && status.data.windows && status.data.windows.m30 ? status.data.windows.m30.cost || 0 : 0,
       ].join("|");
       return view.Memo("softart-token-saver-settings", version, () => buildSettings(view, p));
     },
