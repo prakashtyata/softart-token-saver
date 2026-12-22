@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.3.0";
+const PLUGIN_VERSION = "2.3.1";
 
 const MODES = [
   {
@@ -1550,7 +1550,7 @@ export default plugin.defineWindow((ctx) => {
               hoverGroup: true,
               onPress: () => void checkForUpdateNow(),
             },
-            [ui.icon("refresh", { size: 13, color: hot ? "#FFD700" : p.muted, hoverGroupColor: hot ? "#FFD700" : p.text })],
+            [ui.icon("download", { size: 13, color: hot ? "#FFD700" : p.muted, hoverGroupColor: hot ? "#FFD700" : p.text })],
           );
         })(),
         ui.spacer(),
