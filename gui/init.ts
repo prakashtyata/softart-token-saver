@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.0.0";
+const PLUGIN_VERSION = "2.2.0";
 
 const MODES = [
   {
@@ -303,6 +303,7 @@ export default plugin.defineWindow((ctx) => {
   let statusSeq = 0;
   let lastPreset = "full";
   let presetBusy = "";
+  let updateBusy = false;
   // null = auto (expanded on wide screens, collapsed on narrow ones);
   // the toggle arrow sets an explicit choice for this window's lifetime.
   let bandCollapsedOverride = null;
@@ -776,6 +777,61 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
+  async function reloadPlugin() {
+    try {
+      const svc = typeof Plugins !== "undefined" ? Plugins : ctx.GetService("Plugins");
+      const targets = [];
+      try {
+        const list = await svc.ListAsync(routed.directory || undefined);
+        for (const info of list || []) {
+          if (info && (info.id === RPC_ID || info.package === RPC_ID) && info.target) targets.push(info.target);
+        }
+      } catch (err) {
+        // Fall through to the default target below.
+      }
+      if (targets.length === 0) targets.push(RPC_ID);
+      const ok = await svc.UpdateAsync(targets);
+      if (ok) {
+        Toast.Success("SoftART Token Saver", "Plugin reloading with the latest version…");
+        return;
+      }
+    } catch (err) {
+      // Host update API unavailable for local installs — guide manually.
+    }
+    Toast.Info("Update downloaded", "Reload the plugin in Settings → Extensions → Plugins to activate it.");
+  }
+
+  async function checkForUpdateNow() {
+    if (updateBusy) return;
+    const upd = status.data && status.data.update;
+    if (upd && upd.pendingReload) {
+      await reloadPlugin();
+      return;
+    }
+    updateBusy = true;
+    status.version += 1;
+    try {
+      const res = await Server.RpcAsync(RPC_ID, "checkUpdate", {}, rpcOptions());
+      const payload = rpcPayload(res);
+      await refreshStatusNow(routed.sessionId || "");
+      const after = status.data && status.data.update;
+      if (res && res.ok && payload && payload.ok === false) {
+        Toast.Info("SoftART Token Saver", payload.reason || "Auto-update unavailable.");
+      } else if (after && after.pendingReload) {
+        Toast.Success("SoftART Token Saver", "Update downloaded from GitHub — tap the gold icon again to reload.");
+      } else if (after && after.available) {
+        Toast.Info("SoftART Token Saver", "A newer version exists on GitHub but could not be applied (local changes?). Commit or stash them, then check again.");
+      } else {
+        Toast.Success("SoftART Token Saver", "You're on the latest version.");
+      }
+    } catch (err) {
+      Toast.Error("Update check failed", String((err && err.message) || err));
+    } finally {
+      updateBusy = false;
+      status.version += 1;
+    }
+  }
+
   async function runCompact() {
     if (!routed.sessionId) {
       Toast.Info("Nothing to compact", "Open a session with messages first.");
@@ -830,10 +886,10 @@ export default plugin.defineWindow((ctx) => {
   // the host draws a plugin's own icon synchronously (currentColor).
 
   function brandMark(p) {
-    // The icon's square box (84pt) would inflate the header row; the glyph
-    // itself is ~24pt tall, so constrain + clip to the glyph band.
-    return ui.row({ key: "sa-logo-wrap", h: 26, align: "center", justify: "center", clip: true, shrink: true }, [
-      ui.icon("softart", { key: "sa-logo", size: 84, color: p.primaryHi, shrink: true, label: "SoftART logo" }),
+    // The cropped SoftART mark is near-square (726x621): at size 30 the glyph
+    // is ~26pt tall. The clipped wrapper keeps the header row tight.
+    return ui.row({ key: "sa-logo-wrap", h: 30, align: "center", justify: "center", clip: true, shrink: true }, [
+      ui.icon("softart", { key: "sa-logo", size: 30, color: p.primaryHi, shrink: true, label: "SoftART logo" }),
     ]);
   }
 
@@ -1327,6 +1383,41 @@ export default plugin.defineWindow((ctx) => {
       [
         brandLockup(p, narrow),
         modeTabs(p, preset, presetBusy, choosePreset),
+        (() => {
+          const upd = data && data.update ? data.update : null;
+          const hot = Boolean(upd && (upd.pendingReload || upd.available));
+          return ui.row(
+            {
+              key: "sa-update-btn",
+              align: "center",
+              justify: "center",
+              w: 26,
+              h: 26,
+              radius: 999,
+              fill: hot ? "#FFD7001F" : "#00000000",
+              border: hot ? "#FFD70066" : p.hairline,
+              borderWidth: 1,
+              role: "button",
+              label: upd && upd.pendingReload
+                ? "Update downloaded. Reload plugin to activate."
+                : upd && upd.available
+                  ? "A newer version is available. Tap to update."
+                  : "Check GitHub for SoftART Token Saver updates.",
+              help: upd && upd.pendingReload
+                ? "Update downloaded from GitHub — reload to activate."
+                : upd && upd.available
+                  ? "Newer version on GitHub — tap to pull it."
+                  : "Check GitHub for updates (prakashtyata/softart-token-saver).",
+              focusable: true,
+              cursor: "pointer",
+              opacity: updateBusy ? 0.45 : 1,
+              shrink: true,
+              hoverGroup: true,
+              onPress: () => void checkForUpdateNow(),
+            },
+            [ui.icon("refresh", { size: 13, color: hot ? "#FFD700" : p.muted, hoverGroupColor: hot ? "#FFD700" : p.text })],
+          );
+        })(),
         ui.spacer(),
         ui.row({ key: "sa-actions", align: "center", gap: 1, shrink: true }, [
           actionButton(p, {

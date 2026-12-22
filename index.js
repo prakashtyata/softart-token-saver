@@ -9,12 +9,13 @@
 //
 // Mode presets off / lite / full / ultra mirror the band UI.
 
-import { exec } from "node:child_process";
+import { exec, execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, platform } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Plugin } from "@opencode/plugin";
 import {
   ALWAYS_PROTECTED_TOOLS,
@@ -275,6 +276,94 @@ export default Plugin.define({
     const initialRaw = savedPreset ? { ...rawOptions, preset: savedPreset } : rawOptions;
     let config = applySavedOverrides(resolveConfig(initialRaw, (message) => initialWarnings.push(message)));
     const logger = createLogger(config.debug);
+
+    // ---------------------------------------------------------------------
+    // GitHub auto-update (clone installs only): periodically fetch origin,
+    // fast-forward pull when the working tree is clean, and surface a
+    // "pending reload" state to the band. Fail-open everywhere.
+    const pluginDir = dirname(fileURLToPath(import.meta.url));
+    const updateStateFile = join(pluginDataDir, "update-state.json");
+    const readHeadSha = () => {
+      try {
+        const gitDir = join(pluginDir, ".git");
+        const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+        if (head.startsWith("ref:")) {
+          const ref = head.slice(4).trim();
+          const refFile = join(gitDir, ref);
+          if (existsSync(refFile)) return readFileSync(refFile, "utf8").trim() || null;
+          const packed = readFileSync(join(gitDir, "packed-refs"), "utf8");
+          const line = packed.split("\n").find((entry) => entry.endsWith(" " + ref));
+          return line ? line.split(" ")[0] : null;
+        }
+        return head.length >= 7 ? head : null;
+      } catch {
+        return null;
+      }
+    };
+    const loadedSha = readHeadSha();
+    const readUpdateState = () => {
+      try {
+        const parsed = JSON.parse(readFileSync(updateStateFile, "utf8"));
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch {
+        return {};
+      }
+    };
+    const writeUpdateState = (patch) => {
+      try {
+        mkdirSync(dirname(updateStateFile), { recursive: true });
+        writeFileSync(updateStateFile, JSON.stringify({ ...readUpdateState(), ...patch }, null, 2), "utf8");
+      } catch {
+        // Best effort.
+      }
+    };
+    const runGit = (args) =>
+      new Promise((resolveGit) => {
+        execFile("git", args, { cwd: pluginDir, timeout: 30000, windowsHide: true }, (error, stdout) => {
+          resolveGit(error ? null : String(stdout ?? "").trim());
+        });
+      });
+    const checkForUpdate = async (force = false) => {
+      try {
+        if (rawOptions.autoUpdate === false) return;
+        if (!existsSync(join(pluginDir, ".git"))) return;
+        const now = Date.now();
+        const state = readUpdateState();
+        if (!force && state.lastCheckAt && now - state.lastCheckAt < 3600000) return;
+        if (globalThis.__softartUpdateLock && now - globalThis.__softartUpdateLock < (force ? 60000 : 3600000)) return;
+        globalThis.__softartUpdateLock = now;
+        await runGit(["fetch", "--quiet", "origin", "main"]);
+        const local = readHeadSha();
+        const remote = await runGit(["rev-parse", "origin/main"]);
+        writeUpdateState({ lastCheckAt: now, remoteSha: remote ?? state.remoteSha ?? null, loadedSha: local });
+        if (!remote || !local || remote === local) return;
+        const dirty = await runGit(["status", "--porcelain"]);
+        if (!force && (dirty === null || dirty !== "")) {
+          logger.info("auto-update skipped: working tree is not clean", { local: local.slice(0, 7), remote: remote.slice(0, 7) });
+          return;
+        }
+        const ancestor = await runGit(["merge-base", "--is-ancestor", local, remote]);
+        if (ancestor === null) {
+          logger.info("auto-update skipped: not a fast-forward", { local: local.slice(0, 7), remote: remote.slice(0, 7) });
+          return;
+        }
+        const pulled = await runGit(["pull", "--ff-only", "origin", "main"]);
+        if (pulled !== null) {
+          writeUpdateState({ lastCheckAt: now, remoteSha: remote, appliedSha: remote, appliedAt: now, result: "applied" });
+          logger.info("auto-update applied — reload the plugin to activate", { from: local.slice(0, 7), to: remote.slice(0, 7) });
+        }
+      } catch (error) {
+        logger.debug("auto-update check skipped", { error: errorText(error) });
+      }
+    };
+    const updateTimers = [];
+    if (rawOptions.autoUpdate !== false && existsSync(join(pluginDir, ".git"))) {
+      const first = setTimeout(() => void checkForUpdate(), 15000);
+      first.unref?.();
+      const repeat = setInterval(() => void checkForUpdate(), 6 * 3600000);
+      repeat.unref?.();
+      updateTimers.push(first, repeat);
+    }
     for (const message of initialWarnings) logger.warn("config warning", { detail: message });
     if (savedPreset) logger.info("restored mode preset from band state", { preset: savedPreset });
 
@@ -516,6 +605,19 @@ export default Plugin.define({
         tokensSavedTotal: (summary?.tokensSaved ?? 0) + optimizerSaved + schema.savedTokens,
         memoryRecords,
         windows: usageWindows(),
+        update: (() => {
+          const st = readUpdateState();
+          return {
+            autoUpdate: rawOptions.autoUpdate !== false,
+            isGitClone: existsSync(join(pluginDir, ".git")),
+            loadedSha,
+            remoteSha: st.remoteSha ?? null,
+            appliedSha: st.appliedSha ?? null,
+            lastCheckAt: st.lastCheckAt ?? null,
+            available: Boolean(st.remoteSha && loadedSha && st.remoteSha !== loadedSha),
+            pendingReload: Boolean(st.appliedSha && loadedSha && st.appliedSha !== loadedSha),
+          };
+        })(),
         limits: {
           budgetTokens: config.strategies.budget.enabled ? config.strategies.budget.maxTokens : null,
           shellMaxLines: config.shellFilter.maxLines,
@@ -1343,6 +1445,19 @@ export default Plugin.define({
             additionalProperties: true,
           },
         },
+        checkUpdate: {
+          input: {
+            type: "object",
+            properties: {},
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+            additionalProperties: true,
+          },
+        },
       },
       events: {},
     };
@@ -1351,6 +1466,15 @@ export default Plugin.define({
     try {
       rpcRegistration = await ctx.rpc.register(rpcDefinition, {
         status: async (input) => buildStatus(input?.sessionID),
+        checkUpdate: async () => {
+          if (rawOptions.autoUpdate === false) return { ok: false, reason: "auto-update is disabled in config" };
+          if (!existsSync(join(pluginDir, ".git"))) {
+            return { ok: false, reason: "not a git clone — reinstall via git clone to enable updates" };
+          }
+          await checkForUpdate(true);
+          const summary = buildStatus(null).update;
+          return { ok: true, ...summary };
+        },
         setPreset: async (input) => applyPreset(input?.preset),
         setExcludedPaths: async (input) => {
           const paths = (Array.isArray(input?.paths) ? input.paths : [])
@@ -1457,6 +1581,14 @@ export default Plugin.define({
     });
 
     return async () => {
+      for (const timer of updateTimers) {
+        try {
+          clearTimeout(timer);
+          clearInterval(timer);
+        } catch {
+          // Best effort.
+        }
+      }
       for (const registration of [contextRegistration, toolTransformRegistration, beforeRegistration, afterRegistration, rpcRegistration]) {
         try {
           await registration?.dispose?.();
