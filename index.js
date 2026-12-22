@@ -81,7 +81,7 @@ let windowsCache = { at: 0, value: null };
 let sqliteModulePromise = null;
 
 function emptyWindow() {
-  return { tokens: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0, steps: 0 };
+  return { tokens: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0, steps: 0, oldestAt: null, peak: 0 };
 }
 
 function usageWindows() {
@@ -118,8 +118,15 @@ function usageWindows() {
         }
         const cuts = { h5: now - 5 * 3600 * 1000, w7: now - 7 * 24 * 3600 * 1000, m30: since30d };
         value = { asOf: now, h5: emptyWindow(), w7: emptyWindow(), m30: emptyWindow() };
+        const hourly = new Map();
         for (const row of rows) {
           const t = Number(row.t) || 0;
+          const rowTokens =
+            (Number(row.inp) || 0) + (Number(row.out) || 0) + (Number(row.rea) || 0) + (Number(row.cr) || 0) + (Number(row.cw) || 0);
+          if (t > 0) {
+            const hour = Math.floor(t / 3600000);
+            hourly.set(hour, (hourly.get(hour) || 0) + rowTokens);
+          }
           const add = (w) => {
             w.input += Number(row.inp) || 0;
             w.output += Number(row.out) || 0;
@@ -129,10 +136,38 @@ function usageWindows() {
             w.cost += Number(row.cost) || 0;
             w.steps += 1;
             w.tokens = w.input + w.output + w.reasoning + w.cacheRead + w.cacheWrite;
+            if (t > 0 && (w.oldestAt === null || t < w.oldestAt)) w.oldestAt = t;
           };
           if (t >= cuts.m30) add(value.m30);
           if (t >= cuts.w7) add(value.w7);
           if (t >= cuts.h5) add(value.h5);
+        }
+        // Peak rolling-window usage (last 30d, hourly buckets) — used as the
+        // 100% mark when no explicit usageLimits are configured.
+        value.m30.peak = value.m30.tokens;
+        if (hourly.size > 0) {
+          const keys = [...hourly.keys()];
+          const minH = Math.min(...keys);
+          const maxH = Math.max(...keys);
+          const n = Math.min(maxH - minH + 1, 24 * 31);
+          const arr = new Array(n).fill(0);
+          for (const [h, v] of hourly) {
+            const idx = h - minH;
+            if (idx >= 0 && idx < n) arr[idx] = v;
+          }
+          const prefix = new Array(n + 1).fill(0);
+          for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i] + arr[i];
+          const peakFor = (span) => {
+            let best = 0;
+            for (let i = 0; i < n; i++) {
+              const from = Math.max(0, i - span + 1);
+              const sum = prefix[i + 1] - prefix[from];
+              if (sum > best) best = sum;
+            }
+            return best;
+          };
+          value.h5.peak = peakFor(5);
+          value.w7.peak = peakFor(168);
         }
       } finally {
         db.close();
@@ -605,6 +640,11 @@ export default Plugin.define({
         tokensSavedTotal: (summary?.tokensSaved ?? 0) + optimizerSaved + schema.savedTokens,
         memoryRecords,
         windows: usageWindows(),
+        usageLimits: (() => {
+          const lim = rawOptions.usageLimits && typeof rawOptions.usageLimits === "object" ? rawOptions.usageLimits : {};
+          const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0);
+          return { h5: num(lim.h5), w7: num(lim.w7), m30: num(lim.m30) };
+        })(),
         update: (() => {
           const st = readUpdateState();
           return {

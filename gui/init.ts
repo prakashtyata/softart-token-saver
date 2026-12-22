@@ -1129,6 +1129,64 @@ export default plugin.defineWindow((ctx) => {
     ]);
   }
 
+  function fmtReset(ms) {
+    if (!(ms > 0)) return "resets soon";
+    const mins = Math.floor(ms / 60000);
+    const d = Math.floor(mins / 1440);
+    const h = Math.floor((mins % 1440) / 60);
+    const m = mins % 60;
+    if (d >= 1) return d + "d " + h + "h";
+    if (h >= 1) return h + "h " + m + "m";
+    return Math.max(1, m) + "m";
+  }
+
+  // Quota-style usage bar (label · value · fill · rolling reset countdown).
+  // % is of the configured usageLimits cap when set, else of the peak
+  // rolling-window usage observed in the last 30 days.
+  function windowBar(p, data, key, label, windowMs) {
+    const w = (data.windows && data.windows[key]) || {};
+    const limits = data.usageLimits || {};
+    const limit = Number(limits[key]) || 0;
+    const denom = limit > 0 ? limit : Number(w.peak) || 0;
+    const pct = denom > 0 ? Math.min(100, (Number(w.tokens) || 0) / denom * 100) : 0;
+    const hasLimit = limit > 0;
+    const value = w.tokens > 0 ? (hasLimit ? Math.round(pct) + "%" : fmtTokens(w.tokens)) : "—";
+    const resetsAt = w.oldestAt ? Number(w.oldestAt) + windowMs : 0;
+    const msLeft = resetsAt > 0 ? resetsAt - (data.windows.asOf || Date.now()) : 0;
+    const sub = w.steps > 0
+      ? "Resets in " + fmtReset(msLeft) + (hasLimit ? "" : " · of peak")
+      : "no data yet";
+    const hot = pct >= 90;
+    return ui.col(
+      {
+        key: "sa-winbar-" + key,
+        grow: 1,
+        minW: 104,
+        gap: 3,
+        shrink: true,
+        help: "Token usage incl. cache reads. % is of your configured usageLimits cap, or of your peak observed usage when unset. Reset times are rolling.",
+      },
+      [
+        ui.row({ w: "full", align: "center", gap: 6 }, [
+          ui.text(label, { size: 10, weight: "semibold", color: p.muted, tracking: 0.7, noWrap: true, shrink: true }),
+          ui.spacer(),
+          ui.text(value, { size: 12, weight: "bold", color: hot ? p.danger : p.text, tabular: true, noWrap: true, shrink: true }),
+        ]),
+        ui.row({ key: "sa-winbar-track-" + key, w: "full", h: 5, radius: 999, fill: "#FFFFFF14" }, [
+          ui.box({
+            key: "sa-winbar-fill-" + key,
+            h: 5,
+            w: Math.max(0, Math.min(100, pct)).toFixed(1) + "%",
+            radius: 999,
+            gradient: hot ? ["#FF6B6B", "#FF9E6B"] : p.barGradient,
+            angle: 90,
+          }),
+        ]),
+        ui.text(sub, { size: 10, color: p.faint, noWrap: true, truncate: true }),
+      ],
+    );
+  }
+
   function bandIsCollapsed() {
     return bandCollapsedOverride === null ? isNarrow() : bandCollapsedOverride;
   }
@@ -1526,12 +1584,12 @@ export default plugin.defineWindow((ctx) => {
     );
 
     const windowsRow = data && data.windows
-      ? ui.row({ key: "sa-band-windows", w: "full", align: "center", wrap: true, gap: narrow ? 10 : 18, px: narrow ? 10 : 14, pt: 2, pb: 9 }, [
-          windowLine(p, data, "h5", "LAST 5H"),
-          ui.box({ key: "sa-win-d1", w: 1, h: 14, fill: p.hairline }),
-          windowLine(p, data, "w7", "7 DAYS"),
-          ui.box({ key: "sa-win-d2", w: 1, h: 14, fill: p.hairline }),
-          windowLine(p, data, "m30", "30 DAYS"),
+      ? ui.row({ key: "sa-band-windows", w: "full", align: "start", gap: narrow ? 8 : 14, px: narrow ? 10 : 14, pt: 4, pb: 10 }, [
+          windowBar(p, data, "h5", "LAST 5 HOURS", 5 * 3600000),
+          ui.box({ key: "sa-win-d1", w: 1, h: 44, fill: p.hairline }),
+          windowBar(p, data, "w7", "WEEKLY", 7 * 86400000),
+          ui.box({ key: "sa-win-d2", w: 1, h: 44, fill: p.hairline }),
+          windowBar(p, data, "m30", "MONTHLY", 30 * 86400000),
         ])
       : null;
 
