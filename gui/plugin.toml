@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "softart-token-saver"
 name = "SoftART Token Saver"
-version = "2.2.7"
+version = "2.2.8"
 contract = "1.22"
 description = "SoftART band above the composer: off/lite/full/ultra modes, live cost, token, savings and agent-time metrics, plus Review, Audit, Board and Compact actions."
 entry = "init.ts"

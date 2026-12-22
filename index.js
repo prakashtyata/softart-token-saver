@@ -11,7 +11,7 @@
 
 import { exec, execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, platform } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -77,12 +77,26 @@ function opencodeDataDirCandidates() {
 }
 
 let resolvedDataDir = null;
+let resolvedDataDirAt = 0;
 function opencodeDataDir() {
-  if (resolvedDataDir) return resolvedDataDir;
+  if (resolvedDataDir && Date.now() - resolvedDataDirAt < 300000) return resolvedDataDir;
   const candidates = opencodeDataDirCandidates();
-  // Prefer the first candidate that actually holds the message store (the
-  // desktop app's data dir differs per platform: XDG vs Library/AppData).
-  resolvedDataDir = candidates.find((dir) => existsSync(join(dir, "opencode.db"))) || candidates[0];
+  // Prefer the candidate holding the most recently modified message store:
+  // machines with both CLI and desktop installs can have two DBs, and only
+  // the active app's is fresh (desktop data dir also differs per platform).
+  let best = null;
+  for (const dir of candidates) {
+    try {
+      const dbPath = join(dir, "opencode.db");
+      if (!existsSync(dbPath)) continue;
+      const mtime = statSync(dbPath).mtimeMs;
+      if (!best || mtime > best.mtime) best = { dir, mtime };
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  resolvedDataDir = best ? best.dir : candidates[0];
+  resolvedDataDirAt = Date.now();
   return resolvedDataDir;
 }
 
