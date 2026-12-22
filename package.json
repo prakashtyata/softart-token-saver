@@ -1,6 +1,6 @@
 {
   "name": "softart-token-saver",
-  "version": "2.2.8",
+  "version": "2.2.9",
   "description": "SoftART Token Saver for OpenCode V2: context pruning, tool/output slimming, shell rewrite + compaction, code navigation, project memory, and a band UI (off / lite / full / ultra) with 5h / 7d / 30d token-usage windows.",
   "type": "module",
   "main": "./index.js",

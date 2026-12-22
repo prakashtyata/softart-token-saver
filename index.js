@@ -295,12 +295,46 @@ function refreshGoQuotaCache() {
         goQuotaCache = { at: Date.now(), value: null, inflight: false };
         return;
       }
-      const res = await fetch("https://opencode.ai/zen/go/v1/usage", {
-        headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "User-Agent": GO_UA },
-        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = await res.json();
+      let body = null;
+      try {
+        const res = await fetch("https://opencode.ai/zen/go/v1/usage", {
+          headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "User-Agent": GO_UA },
+          signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        body = await res.json();
+      } catch (fetchError) {
+        // Some runtimes/networks get Cloudflare-challenged on fetch; curl
+        // with a browser UA passes where direct fetch may not.
+        body = await new Promise((resolveCurl) => {
+          execFile(
+            "curl",
+            [
+              "-s",
+              "--max-time",
+              "15",
+              "-H",
+              `Authorization: Bearer ${key}`,
+              "-H",
+              "Accept: application/json",
+              "-H",
+              `User-Agent: ${GO_UA}`,
+              "https://opencode.ai/zen/go/v1/usage",
+            ],
+            { timeout: 20000, windowsHide: true },
+            (error, stdout) => {
+              if (error || !stdout) return resolveCurl(null);
+              try {
+                resolveCurl(JSON.parse(stdout));
+              } catch {
+                resolveCurl(null);
+              }
+            },
+          );
+        });
+        if (!body) throw fetchError;
+        appendLog("INFO", "go quota fetched via curl fallback", {});
+      }
       const usage = body && typeof body === "object" ? body.usage || body : null;
       const meters = {
         rolling: normalizeGoMeter(usage?.rolling),

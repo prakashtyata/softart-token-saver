@@ -9,7 +9,7 @@
 
 export const PLUGIN_ID = "softart-token-saver";
 export const PLUGIN_NAME = "SoftART Token Saver";
-export const PLUGIN_VERSION = "2.2.8";
+export const PLUGIN_VERSION = "2.2.9";
 export const TOOL_NAME = "token_saver";
 export const RPC_ID = "softart-token-saver";
 export const PRESET_NAMES = Object.freeze(["off", "lite", "full", "ultra"]);
