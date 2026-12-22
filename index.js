@@ -65,9 +65,39 @@ const MAX_TRACKED_SESSIONS = 500;
 const MAX_SUBAGENT_CACHE = 1000;
 const LINE_RANGE_RE = /^(\d+)(?:\s*-\s*(\d+))?$/;
 
+function opencodeDataDirCandidates() {
+  const home = homedir();
+  const candidates = [];
+  if (process.env.OPENCODE_DATA_DIR) candidates.push(process.env.OPENCODE_DATA_DIR);
+  if (process.env.XDG_DATA_HOME) candidates.push(join(process.env.XDG_DATA_HOME, "opencode"));
+  candidates.push(join(home, ".local", "share", "opencode"));
+  if (platform() === "darwin") candidates.push(join(home, "Library", "Application Support", "opencode"));
+  if (platform() === "win32" && process.env.APPDATA) candidates.push(join(process.env.APPDATA, "opencode"));
+  return [...new Set(candidates)];
+}
+
+let resolvedDataDir = null;
 function opencodeDataDir() {
-  const data = process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share");
-  return join(data, "opencode");
+  if (resolvedDataDir) return resolvedDataDir;
+  const candidates = opencodeDataDirCandidates();
+  // Prefer the first candidate that actually holds the message store (the
+  // desktop app's data dir differs per platform: XDG vs Library/AppData).
+  resolvedDataDir = candidates.find((dir) => existsSync(join(dir, "opencode.db"))) || candidates[0];
+  return resolvedDataDir;
+}
+
+function openDbReadOnly(path) {
+  const DatabaseSync = globalThis.__softartSqlite;
+  if (!DatabaseSync) return null;
+  const attempts = [{ readOnly: true }, { readonly: true }, {}];
+  for (const opts of attempts) {
+    try {
+      return new DatabaseSync(path, opts);
+    } catch {
+      // Try the next option spelling (node:sqlite vs bun:sqlite).
+    }
+  }
+  return null;
 }
 
 function opencodeLogDir() {
@@ -93,8 +123,8 @@ function usageWindows() {
     // node:sqlite is loaded lazily at first use inside the plugin closure via
     // globalThis.__softartSqlite (set by the loader below); fall back quietly.
     const DatabaseSync = globalThis.__softartSqlite;
-    if (DatabaseSync) {
-      const db = new DatabaseSync(dbPath, { readOnly: true });
+    const db = DatabaseSync ? openDbReadOnly(dbPath) : null;
+    if (db) {
       try {
         const since30d = now - 30 * 24 * 3600 * 1000;
         const cols = `time_created AS t,
@@ -194,7 +224,8 @@ function readGoApiKey() {
   try {
     const DatabaseSync = globalThis.__softartSqlite;
     if (!DatabaseSync) return null;
-    const db = new DatabaseSync(join(opencodeDataDir(), "opencode.db"), { readOnly: true });
+    const db = openDbReadOnly(join(opencodeDataDir(), "opencode.db"));
+    if (!db) return null;
     try {
       const row = db
         .prepare("SELECT value FROM credential WHERE integration_id = 'opencode-go' AND active = 1 ORDER BY time_updated DESC LIMIT 1")
@@ -358,15 +389,22 @@ function replaceResultText(event, result, prop, text) {
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
-    // Optional: enable token-usage windows where the host runtime ships node:sqlite.
+    // Optional: enable token-usage windows where the host runtime ships a
+    // SQLite driver (node:sqlite, or bun:sqlite on Bun-based hosts).
     if (!globalThis.__softartSqlite) {
       try {
         const sqlite = await import("node:sqlite");
         if (sqlite && typeof sqlite.DatabaseSync === "function") globalThis.__softartSqlite = sqlite.DatabaseSync;
       } catch {
-        globalThis.__softartSqlite = null;
+        try {
+          const bunSqlite = await import("bun:sqlite");
+          if (bunSqlite && typeof bunSqlite.Database === "function") globalThis.__softartSqlite = bunSqlite.Database;
+        } catch {
+          globalThis.__softartSqlite = null;
+        }
       }
     }
+    // (data-dir + sqlite diagnostics are logged with "plugin loaded" below)
     const directory = ctx.location?.directory ?? process.cwd();
     const pluginDataDir = join(opencodeDataDir(), PLUGIN_ID);
     const stateFile = join(pluginDataDir, "state.json");
@@ -1698,6 +1736,8 @@ export default Plugin.define({
       version: PLUGIN_VERSION,
       app: ctx.app?.version,
       directory,
+      dataDir: opencodeDataDir(),
+      sqlite: Boolean(globalThis.__softartSqlite),
       preset: config.preset,
       enabled: config.enabled,
       debug: config.debug,
