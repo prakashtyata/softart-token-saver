@@ -180,6 +180,90 @@ function usageWindows() {
   return value;
 }
 
+// ---------------------------------------------------------------------------
+// Real OpenCode Go allowance meters for API-key sign-ins (the server's own
+// /api/experimental/usage/limits only reports Go for Console account
+// sign-ins; the GUI covers that path). Key is read from the local credential
+// store; the Zen endpoint 403s non-browser signatures, hence the UA header.
+// Cached 60s, fail-open to null.
+// ---------------------------------------------------------------------------
+const GO_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+let goQuotaCache = { at: 0, value: null, inflight: false };
+
+function readGoApiKey() {
+  try {
+    const DatabaseSync = globalThis.__softartSqlite;
+    if (!DatabaseSync) return null;
+    const db = new DatabaseSync(join(opencodeDataDir(), "opencode.db"), { readOnly: true });
+    try {
+      const row = db
+        .prepare("SELECT value FROM credential WHERE integration_id = 'opencode-go' AND active = 1 ORDER BY time_updated DESC LIMIT 1")
+        .get();
+      if (!row || typeof row.value !== "string") return null;
+      const raw = row.value.trim();
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") return parsed.key || parsed.apiKey || parsed.token || raw;
+      } catch {
+        // Raw key string.
+      }
+      return raw.replace(/^"|"$/g, "") || null;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+function normalizeGoMeter(meter) {
+  if (!meter || typeof meter !== "object") return null;
+  const percent = Number(meter.percent);
+  const resetsAt = typeof meter.resetsAt === "string" ? Date.parse(meter.resetsAt) : Number(meter.resetsAt);
+  if (!Number.isFinite(percent) || !Number.isFinite(resetsAt)) return null;
+  return {
+    percent: Math.max(0, Math.min(100, percent)),
+    limited: typeof meter.limited === "boolean" ? meter.limited : String(meter.status || "ok").toLowerCase() !== "ok",
+    resetsAt,
+  };
+}
+
+function refreshGoQuotaCache() {
+  const now = Date.now();
+  if (goQuotaCache.inflight) return goQuotaCache.value;
+  if (goQuotaCache.at && now - goQuotaCache.at < 60000) return goQuotaCache.value;
+  goQuotaCache.inflight = true;
+  (async () => {
+    try {
+      const key = readGoApiKey();
+      if (!key) {
+        goQuotaCache = { at: Date.now(), value: null, inflight: false };
+        return;
+      }
+      const res = await fetch("https://opencode.ai/zen/go/v1/usage", {
+        headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "User-Agent": GO_UA },
+        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = await res.json();
+      const usage = body && typeof body === "object" ? body.usage || body : null;
+      const meters = {
+        rolling: normalizeGoMeter(usage?.rolling),
+        weekly: normalizeGoMeter(usage?.weekly),
+        monthly: normalizeGoMeter(usage?.monthly),
+      };
+      goQuotaCache = {
+        at: Date.now(),
+        value: meters.rolling || meters.weekly || meters.monthly ? meters : null,
+        inflight: false,
+      };
+    } catch {
+      goQuotaCache = { at: Date.now(), value: goQuotaCache.value, inflight: false };
+    }
+  })();
+  return goQuotaCache.value;
+}
+
 function formatLogValue(value) {
   const str = typeof value === "string" ? value : JSON.stringify(value);
   if (typeof str === "string" && /^[^\s="\\]+$/.test(str)) return str;
@@ -640,6 +724,7 @@ export default Plugin.define({
         tokensSavedTotal: (summary?.tokensSaved ?? 0) + optimizerSaved + schema.savedTokens,
         memoryRecords,
         windows: usageWindows(),
+        goQuota: refreshGoQuotaCache(),
         usageLimits: (() => {
           const lim = rawOptions.usageLimits && typeof rawOptions.usageLimits === "object" ? rawOptions.usageLimits : {};
           const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0);

@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.2.3";
+const PLUGIN_VERSION = "2.2.4";
 
 const MODES = [
   {
@@ -1178,21 +1178,27 @@ export default plugin.defineWindow((ctx) => {
     const denom = limit > 0 ? limit : Number(w.peak) || 0;
     let pct = denom > 0 ? Math.min(100, (Number(w.tokens) || 0) / denom * 100) : 0;
     const hasLimit = limit > 0;
-    let value = w.tokens > 0 ? (hasLimit ? Math.round(pct) + "%" : fmtTokens(w.tokens)) : "—";
+    let value = w.tokens > 0 ? Math.round(pct) + "%" : "—";
     const resetsAt = w.oldestAt ? Number(w.oldestAt) + windowMs : 0;
     const msLeft = resetsAt > 0 ? resetsAt - (data.windows.asOf || Date.now()) : 0;
     let sub = w.steps > 0
-      ? "Resets in " + fmtReset(msLeft) + (hasLimit ? "" : " · of peak")
+      ? "Resets in " + fmtReset(msLeft) + " · " + fmtTokens(w.tokens) + (hasLimit ? "" : " · of peak")
       : "no data yet";
-    let hot = pct >= 90;
-    const meter = goQuota.data && goQuota.data[key] && Number.isFinite(Number(goQuota.data[key].percent))
-      ? goQuota.data[key]
-      : null;
-    if (meter) {
-      pct = Math.max(0, Math.min(100, Number(meter.percent)));
+    let hot = hasLimit && pct >= 90;
+    // Real OpenCode Go meters win over estimates. Both auth methods: API-key
+    // sign-in (server-fetched data.goQuota) and Console account sign-in
+    // (GUI-fetched /api/experimental/usage/limits).
+    const meterSrc =
+      data.goQuota && data.goQuota[key] && Number.isFinite(Number(data.goQuota[key].percent))
+        ? data.goQuota[key]
+        : goQuota.data && goQuota.data[key] && Number.isFinite(Number(goQuota.data[key].percent))
+          ? goQuota.data[key]
+          : null;
+    if (meterSrc) {
+      pct = Math.max(0, Math.min(100, Number(meterSrc.percent)));
       value = Math.round(pct) + "%";
-      sub = "Resets in " + fmtReset(Number(meter.resetsAt) - Date.now());
-      hot = pct >= 90 || meter.limited === true;
+      sub = "Resets in " + fmtReset(Number(meterSrc.resetsAt) - Date.now());
+      hot = pct >= 90 || meterSrc.limited === true;
     }
     return ui.col(
       {
@@ -1201,7 +1207,7 @@ export default plugin.defineWindow((ctx) => {
         minW: 104,
         gap: 3,
         shrink: true,
-        help: "Live OpenCode Go allowance when signed in; otherwise % is of your configured usageLimits cap, or of peak observed usage. Token counts include cache reads.",
+        help: "Live OpenCode Go allowance (API-key or Console sign-in) when available; otherwise % is of your configured usageLimits cap, or of peak observed usage. Token counts include cache reads.",
       },
       [
         ui.row({ w: "full", align: "center", gap: 6 }, [
@@ -1388,6 +1394,11 @@ export default plugin.defineWindow((ctx) => {
     if (!graphState.result) fetchGraph(graphState.query, graphState.depth);
   }
 
+  function goMeterVersion(go) {
+    if (!go) return "nogo";
+    return [go.rolling, go.weekly, go.monthly].map((m) => (m ? Math.round(Number(m.percent) || 0) + "@" + (m.resetsAt || 0) : "-")).join(",");
+  }
+
   function bandVersion(view) {
     const s = currentSession();
     const u = s && s.usage ? s.usage : null;
@@ -1412,11 +1423,8 @@ export default plugin.defineWindow((ctx) => {
       routed.sessionId ? Math.floor(agentMsFor(routed.sessionId) / 1000) : 0,
       "logo1",
       windowsVersion(data),
-      goQuota.data
-        ? [goQuota.data.rolling, goQuota.data.weekly, goQuota.data.monthly]
-            .map((m) => (m ? Math.round(Number(m.percent) || 0) + "@" + (m.resetsAt || 0) : "-"))
-            .join(",")
-        : "nogo",
+      goMeterVersion(data && data.goQuota),
+      goMeterVersion(goQuota.data),
       data && data.autoPreset ? (data.autoPreset.enabled ? "auto:" + data.autoPreset.state + ":" + (data.autoPreset.switches || 0) : "automanual") : "x",
       data && data.aggregate ? data.aggregate.missedTokens || 0 : 0,
     ].join("|");
