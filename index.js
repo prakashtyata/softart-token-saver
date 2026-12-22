@@ -1048,7 +1048,9 @@ export default Plugin.define({
             ...event.system,
             {
               type: "text",
-              text: `[SoftART context hint] The outbound context is ~${dispatchStats.rawTokens} tokens this request; Token Saver has kept ~${saved} tokens out of requests this session. Prefer code_nav (outline / symbol / refs) and targeted grep/read ranges over whole-file reads, and avoid repeating reads of unchanged files.`,
+              // Static text on purpose: live numbers here would change every
+              // dispatch and bust the prompt cache from the system prompt on.
+              text: `[SoftART context hint] This session's outbound context is large. Prefer code_nav (outline / symbol / refs) and targeted grep/read ranges over whole-file reads, and avoid repeating reads of unchanged files.`,
             },
           ];
           logger.info("context hint injected", { sessionID: event.sessionID, rawTokens: dispatchStats.rawTokens, savedTokens: saved });

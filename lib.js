@@ -9,7 +9,7 @@
 
 export const PLUGIN_ID = "softart-token-saver";
 export const PLUGIN_NAME = "SoftART Token Saver";
-export const PLUGIN_VERSION = "2.3.2";
+export const PLUGIN_VERSION = "2.3.3";
 export const TOOL_NAME = "token_saver";
 export const RPC_ID = "softart-token-saver";
 export const PRESET_NAMES = Object.freeze(["off", "lite", "full", "ultra"]);
@@ -885,10 +885,9 @@ function placeholderFor(entry, reason, currentTurn) {
     case "supersededReads":
       return `${PLACEHOLDER_PREFIX} Omitted ${label} output (${tokens}); a newer call with the same input is kept below. Re-run if needed.`;
     case "purgeErrors":
-      return `${PLACEHOLDER_PREFIX} Omitted old error output from ${label} (${tokens}, ${Math.max(
-        0,
-        currentTurn - entry.turn,
-      )} turn(s) ago).`;
+      // NOTE: intentionally static text — a relative "N turns ago" changes
+      // every dispatch and busts the provider prompt cache from this point on.
+      return `${PLACEHOLDER_PREFIX} Omitted old error output from ${label} (${tokens}).`;
     case "budget":
       return `${PLACEHOLDER_PREFIX} Omitted old ${label} output (${tokens}, turn ${entry.turn}) to save context. Re-run if needed.`;
     default:

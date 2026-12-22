@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.3.2";
+const PLUGIN_VERSION = "2.3.3";
 
 const MODES = [
   {
