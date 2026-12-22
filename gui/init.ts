@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.4.0";
+const PLUGIN_VERSION = "2.4.1";
 
 const MODES = [
   {
@@ -1508,7 +1508,10 @@ export default plugin.defineWindow((ctx) => {
     // Sub lines
     let costSub;
     if (!session) costSub = "no active session";
-    else if (cost <= 0) costSub = "no spend yet";
+    else if (cost <= 0) {
+      const mid = String(session.usageModelId || session.modelId || "").toLowerCase();
+      costSub = tokens > 0 || mid.includes("free") ? "free model" : "no spend yet";
+    }
     else if (usage && usage.cacheRead) costSub = fmtTokens(usage.cacheRead) + " cache reads";
     else costSub = "this session";
 
