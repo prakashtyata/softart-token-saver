@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.3.1";
+const PLUGIN_VERSION = "2.3.2";
 
 const MODES = [
   {
@@ -807,6 +807,7 @@ export default plugin.defineWindow((ctx) => {
   }
 
   async function reloadPlugin() {
+    // Preferred: the host's plugin update API (package plugins).
     try {
       const svc = typeof Plugins !== "undefined" ? Plugins : ctx.GetService("Plugins");
       const targets = [];
@@ -825,7 +826,18 @@ export default plugin.defineWindow((ctx) => {
         return;
       }
     } catch (err) {
-      // Host update API unavailable for local installs — guide manually.
+      // Host update API unavailable for local installs — fall through.
+    }
+    // Local-folder installs: ask the server to rebuild its locations, which
+    // reloads this plugin from the updated files on disk.
+    try {
+      const res = await Server.RequestAsync("POST", "/api/location/reload", {}, rpcOptions());
+      if (res && res.status >= 200 && res.status < 300) {
+        Toast.Success("SoftART Token Saver", "Reloading with the latest version…");
+        return;
+      }
+    } catch (err) {
+      // Fall through to manual guidance.
     }
     Toast.Info("Update downloaded", "Reload the plugin in Settings → Extensions → Plugins to activate it.");
   }

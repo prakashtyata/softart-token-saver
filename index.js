@@ -831,15 +831,25 @@ export default Plugin.define({
         })(),
         update: (() => {
           const st = readUpdateState();
+          // Compare against the tree's CURRENT HEAD, not just recorded state:
+          // a pull applies new code to disk while this instance keeps running
+          // the old code — pendingReload is exactly that gap. (Stale state
+          // files from manual resets must not resurrect a phantom reload.)
+          const headSha = readHeadSha();
+          const pendingReload = Boolean(headSha && loadedSha && headSha !== loadedSha);
+          if (pendingReload && st.appliedSha !== headSha) {
+            writeUpdateState({ appliedSha: headSha, appliedAt: Date.now(), result: "applied" });
+          }
           return {
             autoUpdate: rawOptions.autoUpdate !== false,
             isGitClone: existsSync(join(pluginDir, ".git")),
             loadedSha,
+            headSha,
             remoteSha: st.remoteSha ?? null,
-            appliedSha: st.appliedSha ?? null,
+            appliedSha: pendingReload ? headSha : null,
             lastCheckAt: st.lastCheckAt ?? null,
-            available: Boolean(st.remoteSha && loadedSha && st.remoteSha !== loadedSha),
-            pendingReload: Boolean(st.appliedSha && loadedSha && st.appliedSha !== loadedSha),
+            available: Boolean(st.remoteSha && headSha && st.remoteSha !== headSha),
+            pendingReload,
           };
         })(),
         limits: {
