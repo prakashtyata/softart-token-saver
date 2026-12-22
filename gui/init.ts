@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.2.5";
+const PLUGIN_VERSION = "2.2.6";
 
 const MODES = [
   {
@@ -1188,11 +1188,12 @@ export default plugin.defineWindow((ctx) => {
     // Real OpenCode Go meters win over estimates. Both auth methods: API-key
     // sign-in (server-fetched data.goQuota) and Console account sign-in
     // (GUI-fetched /api/experimental/usage/limits).
+    const meterKey = key === "h5" ? "rolling" : key === "w7" ? "weekly" : "monthly";
     const meterSrc =
-      data.goQuota && data.goQuota[key] && Number.isFinite(Number(data.goQuota[key].percent))
-        ? data.goQuota[key]
-        : goQuota.data && goQuota.data[key] && Number.isFinite(Number(goQuota.data[key].percent))
-          ? goQuota.data[key]
+      data.goQuota && data.goQuota[meterKey] && Number.isFinite(Number(data.goQuota[meterKey].percent))
+        ? data.goQuota[meterKey]
+        : goQuota.data && goQuota.data[meterKey] && Number.isFinite(Number(goQuota.data[meterKey].percent))
+          ? goQuota.data[meterKey]
           : null;
     if (meterSrc) {
       pct = Math.max(0, Math.min(100, Number(meterSrc.percent)));
