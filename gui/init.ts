@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.2.2";
+const PLUGIN_VERSION = "2.2.3";
 
 const MODES = [
   {
@@ -304,6 +304,9 @@ export default plugin.defineWindow((ctx) => {
   let lastPreset = "full";
   let presetBusy = "";
   let updateBusy = false;
+  // Real OpenCode Go allowance meters from /api/experimental/usage/limits
+  // ({ rolling, weekly, monthly } each { percent, limited, resetsAt }).
+  const goQuota = { data: null, fetchedAt: 0, inflight: false };
   // null = auto (expanded on wide screens, collapsed on narrow ones);
   // the toggle arrow sets an explicit choice for this window's lifetime.
   let bandCollapsedOverride = null;
@@ -478,6 +481,30 @@ export default plugin.defineWindow((ctx) => {
     });
   }
 
+  function refreshGoQuota(force) {
+    const now = Date.now();
+    if (goQuota.inflight) return;
+    if (!force && goQuota.fetchedAt && now - goQuota.fetchedAt < 60000) return;
+    goQuota.inflight = true;
+    (async () => {
+      try {
+        const res = await Server.RequestAsync("GET", "/api/experimental/usage/limits", undefined, rpcOptions());
+        const body = res && res.json && typeof res.json === "object" ? res.json : null;
+        const payload = body && body.data && typeof body.data === "object" ? body.data : body;
+        const go = payload && payload.go && typeof payload.go === "object" ? payload.go : null;
+        if (res && res.ok && go && (go.rolling || go.weekly || go.monthly)) {
+          goQuota.data = go;
+          status.version += 1;
+        }
+      } catch (err) {
+        // Fall back to DB-derived bars below.
+      } finally {
+        goQuota.fetchedAt = Date.now();
+        goQuota.inflight = false;
+      }
+    })();
+  }
+
   function prepare(sessionId, directory, server, draft) {
     const key = sessionId ? sessionId : "draft:" + (directory || "");
     routed.sessionId = sessionId || "";
@@ -509,6 +536,7 @@ export default plugin.defineWindow((ctx) => {
       const ttl = session && session.busy ? TTL_BUSY_MS : TTL_IDLE_MS;
       if (age > ttl) refreshStatusNow(sessionId || "");
     }
+    refreshGoQuota(false);
     return session;
   }
 
@@ -1148,15 +1176,24 @@ export default plugin.defineWindow((ctx) => {
     const limits = data.usageLimits || {};
     const limit = Number(limits[key]) || 0;
     const denom = limit > 0 ? limit : Number(w.peak) || 0;
-    const pct = denom > 0 ? Math.min(100, (Number(w.tokens) || 0) / denom * 100) : 0;
+    let pct = denom > 0 ? Math.min(100, (Number(w.tokens) || 0) / denom * 100) : 0;
     const hasLimit = limit > 0;
-    const value = w.tokens > 0 ? (hasLimit ? Math.round(pct) + "%" : fmtTokens(w.tokens)) : "—";
+    let value = w.tokens > 0 ? (hasLimit ? Math.round(pct) + "%" : fmtTokens(w.tokens)) : "—";
     const resetsAt = w.oldestAt ? Number(w.oldestAt) + windowMs : 0;
     const msLeft = resetsAt > 0 ? resetsAt - (data.windows.asOf || Date.now()) : 0;
-    const sub = w.steps > 0
+    let sub = w.steps > 0
       ? "Resets in " + fmtReset(msLeft) + (hasLimit ? "" : " · of peak")
       : "no data yet";
-    const hot = pct >= 90;
+    let hot = pct >= 90;
+    const meter = goQuota.data && goQuota.data[key] && Number.isFinite(Number(goQuota.data[key].percent))
+      ? goQuota.data[key]
+      : null;
+    if (meter) {
+      pct = Math.max(0, Math.min(100, Number(meter.percent)));
+      value = Math.round(pct) + "%";
+      sub = "Resets in " + fmtReset(Number(meter.resetsAt) - Date.now());
+      hot = pct >= 90 || meter.limited === true;
+    }
     return ui.col(
       {
         key: "sa-winbar-" + key,
@@ -1164,7 +1201,7 @@ export default plugin.defineWindow((ctx) => {
         minW: 104,
         gap: 3,
         shrink: true,
-        help: "Token usage incl. cache reads. % is of your configured usageLimits cap, or of your peak observed usage when unset. Reset times are rolling.",
+        help: "Live OpenCode Go allowance when signed in; otherwise % is of your configured usageLimits cap, or of peak observed usage. Token counts include cache reads.",
       },
       [
         ui.row({ w: "full", align: "center", gap: 6 }, [
@@ -1358,7 +1395,7 @@ export default plugin.defineWindow((ctx) => {
     const savedTotal = data ? (routed.sessionId ? sessionSavings(data).total : allTimeSavings(data).total) : -1;
     return [
       view && view.dark === false ? "l" : "d",
-      "band-3",
+      "band-4",
       status.version,
       status.key,
       status.error || "",
@@ -1375,6 +1412,11 @@ export default plugin.defineWindow((ctx) => {
       routed.sessionId ? Math.floor(agentMsFor(routed.sessionId) / 1000) : 0,
       "logo1",
       windowsVersion(data),
+      goQuota.data
+        ? [goQuota.data.rolling, goQuota.data.weekly, goQuota.data.monthly]
+            .map((m) => (m ? Math.round(Number(m.percent) || 0) + "@" + (m.resetsAt || 0) : "-"))
+            .join(",")
+        : "nogo",
       data && data.autoPreset ? (data.autoPreset.enabled ? "auto:" + data.autoPreset.state + ":" + (data.autoPreset.switches || 0) : "automanual") : "x",
       data && data.aggregate ? data.aggregate.missedTokens || 0 : 0,
     ].join("|");
