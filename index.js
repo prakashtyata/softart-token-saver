@@ -578,7 +578,7 @@ export default Plugin.define({
     if (rawOptions.autoUpdate !== false && existsSync(join(pluginDir, ".git"))) {
       const first = setTimeout(() => void checkForUpdate(), 15000);
       first.unref?.();
-      const repeat = setInterval(() => void checkForUpdate(), 6 * 3600000);
+      const repeat = setInterval(() => void checkForUpdate(), 3600000);
       repeat.unref?.();
       updateTimers.push(first, repeat);
     }

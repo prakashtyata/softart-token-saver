@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.3.3";
+const PLUGIN_VERSION = "2.4.0";
 
 const MODES = [
   {
@@ -304,6 +304,7 @@ export default plugin.defineWindow((ctx) => {
   let lastPreset = "full";
   let presetBusy = "";
   let updateBusy = false;
+  let lastUpdateNotice = "";
   let usageBusy = false;
   // Real OpenCode Go allowance meters from /api/experimental/usage/limits
   // ({ rolling, weekly, monthly } each { percent, limited, resetsAt }).
@@ -440,6 +441,24 @@ export default plugin.defineWindow((ctx) => {
         status.data = payload;
         status.error = "";
         lastPreset = payload.preset;
+        const upd = payload.update;
+        if (upd && typeof upd === "object") {
+          const sig = (upd.pendingReload ? "pending" : upd.available ? "avail" : "none") + ":" + (upd.appliedSha || upd.remoteSha || "");
+          if ((upd.pendingReload || upd.available) && sig !== lastUpdateNotice) {
+            lastUpdateNotice = sig;
+            try {
+              if (upd.pendingReload) {
+                Toast.Success("SoftART Token Saver updated", "New version downloaded — tap the gold download icon to reload.");
+              } else {
+                Toast.Info("SoftART Token Saver update available", "Tap the gold download icon by the mode pills to update.");
+              }
+            } catch (err) {
+              // Toasts are best effort.
+            }
+          } else if (!upd.pendingReload && !upd.available) {
+            lastUpdateNotice = sig;
+          }
+        }
         const limit = Number(payload.guardrailMonthlyUsd) || 0;
         const spent30d = payload.windows && payload.windows.m30 ? Number(payload.windows.m30.cost) || 0 : 0;
         if (limit > 0 && spent30d >= limit) {
@@ -1562,7 +1581,7 @@ export default plugin.defineWindow((ctx) => {
               hoverGroup: true,
               onPress: () => void checkForUpdateNow(),
             },
-            [ui.icon("download", { size: 13, color: hot ? "#FFD700" : p.muted, hoverGroupColor: hot ? "#FFD700" : p.text })],
+            [ui.icon("download", { size: 13, spin: updateBusy || hot, color: hot ? "#FFD700" : p.muted, hoverGroupColor: hot ? "#FFD700" : p.text })],
           );
         })(),
         ui.spacer(),
@@ -1700,7 +1719,7 @@ export default plugin.defineWindow((ctx) => {
               hoverGroup: true,
               onPress: () => void refreshUsageNow(),
             },
-            [ui.icon("refresh", { size: 11, color: p.muted, hoverGroupColor: p.text })],
+            [ui.icon("refresh", { size: 11, spin: usageBusy, color: p.muted, hoverGroupColor: p.text })],
           ),
         ])
       : null;
