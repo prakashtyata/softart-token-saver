@@ -20,7 +20,7 @@ import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 
 const RPC_ID = "softart-token-saver";
-const PLUGIN_VERSION = "2.2.9";
+const PLUGIN_VERSION = "2.3.0";
 
 const MODES = [
   {
@@ -304,6 +304,7 @@ export default plugin.defineWindow((ctx) => {
   let lastPreset = "full";
   let presetBusy = "";
   let updateBusy = false;
+  let usageBusy = false;
   // Real OpenCode Go allowance meters from /api/experimental/usage/limits
   // ({ rolling, weekly, monthly } each { percent, limited, resetsAt }).
   const goQuota = { data: null, fetchedAt: 0, inflight: false };
@@ -856,6 +857,31 @@ export default plugin.defineWindow((ctx) => {
       Toast.Error("Update check failed", String((err && err.message) || err));
     } finally {
       updateBusy = false;
+      status.version += 1;
+    }
+  }
+
+  async function refreshUsageNow() {
+    if (usageBusy) return;
+    usageBusy = true;
+    status.version += 1;
+    try {
+      await Server.RpcAsync(RPC_ID, "refreshUsage", {}, rpcOptions());
+      refreshGoQuota(true);
+      await refreshStatusNow(routed.sessionId || "");
+      // Second polite poll once the server-side Go fetch has landed.
+      try {
+        task.spawn(async () => {
+          await task.delay(1.5);
+          if (!disposed) await refreshStatusNow(routed.sessionId || "");
+        });
+      } catch (err) {
+        // Non-fatal: the next TTL poll picks the fresh meters up anyway.
+      }
+    } catch (err) {
+      Toast.Error("Refresh failed", String((err && err.message) || err));
+    } finally {
+      usageBusy = false;
       status.version += 1;
     }
   }
@@ -1641,6 +1667,29 @@ export default plugin.defineWindow((ctx) => {
           windowBar(p, data, "w7", "WEEKLY", 7 * 86400000),
           ui.box({ key: "sa-win-d2", w: 1, h: 44, fill: p.hairline }),
           windowBar(p, data, "m30", "MONTHLY", 30 * 86400000),
+          ui.row(
+            {
+              key: "sa-usage-refresh",
+              align: "center",
+              justify: "center",
+              w: 24,
+              h: 24,
+              radius: 999,
+              fill: "#00000000",
+              border: p.hairline,
+              borderWidth: 1,
+              role: "button",
+              label: "Fetch latest usage and Go quota data.",
+              help: "Fetch fresh usage windows and OpenCode Go quota now.",
+              focusable: true,
+              cursor: "pointer",
+              opacity: usageBusy ? 0.45 : 1,
+              shrink: true,
+              hoverGroup: true,
+              onPress: () => void refreshUsageNow(),
+            },
+            [ui.icon("refresh", { size: 11, color: p.muted, hoverGroupColor: p.text })],
+          ),
         ])
       : null;
 

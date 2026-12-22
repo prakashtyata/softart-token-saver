@@ -273,7 +273,7 @@ function normalizeGoMeter(meter) {
   };
 }
 
-function refreshGoQuotaCache() {
+function refreshGoQuotaCache(force = false) {
   const now = Date.now();
   if (goQuotaCache.inflight) {
     // Self-heal a stuck fetch (e.g. a runtime where the request never settles).
@@ -284,7 +284,7 @@ function refreshGoQuotaCache() {
       return goQuotaCache.value;
     }
   }
-  if (goQuotaCache.at && now - goQuotaCache.at < 60000) return goQuotaCache.value;
+  if (!force && goQuotaCache.at && now - goQuotaCache.at < 60000) return goQuotaCache.value;
   goQuotaCache.inflight = true;
   goQuotaCache.startedAt = now;
   (async () => {
@@ -1682,6 +1682,19 @@ export default Plugin.define({
             additionalProperties: true,
           },
         },
+        refreshUsage: {
+          input: {
+            type: "object",
+            properties: {},
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+            additionalProperties: true,
+          },
+        },
       },
       events: {},
     };
@@ -1698,6 +1711,19 @@ export default Plugin.define({
           await checkForUpdate(true);
           const summary = buildStatus(null).update;
           return { ok: true, ...summary };
+        },
+        refreshUsage: async () => {
+          windowsCache.at = 0;
+          const windows = usageWindows();
+          const goQuota = refreshGoQuotaCache(true);
+          return {
+            ok: true,
+            fetchedAt: Date.now(),
+            windows: windows
+              ? { h5: windows.h5?.tokens ?? 0, w7: windows.w7?.tokens ?? 0, m30: windows.m30?.tokens ?? 0 }
+              : null,
+            goQuota,
+          };
         },
         setPreset: async (input) => applyPreset(input?.preset),
         setExcludedPaths: async (input) => {
