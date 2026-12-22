@@ -230,13 +230,23 @@ function normalizeGoMeter(meter) {
 
 function refreshGoQuotaCache() {
   const now = Date.now();
-  if (goQuotaCache.inflight) return goQuotaCache.value;
+  if (goQuotaCache.inflight) {
+    // Self-heal a stuck fetch (e.g. a runtime where the request never settles).
+    if (goQuotaCache.startedAt && now - goQuotaCache.startedAt > 20000) {
+      goQuotaCache.inflight = false;
+      appendLog("INFO", "go quota fetch timed out; retrying", {});
+    } else {
+      return goQuotaCache.value;
+    }
+  }
   if (goQuotaCache.at && now - goQuotaCache.at < 60000) return goQuotaCache.value;
   goQuotaCache.inflight = true;
+  goQuotaCache.startedAt = now;
   (async () => {
     try {
       const key = readGoApiKey();
       if (!key) {
+        appendLog("INFO", "go quota: no active opencode-go API key credential found", {});
         goQuotaCache = { at: Date.now(), value: null, inflight: false };
         return;
       }
@@ -252,12 +262,15 @@ function refreshGoQuotaCache() {
         weekly: normalizeGoMeter(usage?.weekly),
         monthly: normalizeGoMeter(usage?.monthly),
       };
-      goQuotaCache = {
-        at: Date.now(),
-        value: meters.rolling || meters.weekly || meters.monthly ? meters : null,
-        inflight: false,
-      };
-    } catch {
+      const ok = Boolean(meters.rolling || meters.weekly || meters.monthly);
+      appendLog("INFO", ok ? "go quota fetched (API key)" : "go quota response had no usable meters", {
+        rolling: meters.rolling?.percent ?? null,
+        weekly: meters.weekly?.percent ?? null,
+        monthly: meters.monthly?.percent ?? null,
+      });
+      goQuotaCache = { at: Date.now(), value: ok ? meters : null, inflight: false };
+    } catch (error) {
+      appendLog("INFO", "go quota fetch failed", { error: String(error?.message || error) });
       goQuotaCache = { at: Date.now(), value: goQuotaCache.value, inflight: false };
     }
   })();
