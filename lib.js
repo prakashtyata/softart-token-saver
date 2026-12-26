@@ -9,7 +9,7 @@
 
 export const PLUGIN_ID = "softart-token-saver";
 export const PLUGIN_NAME = "SoftART Token Saver";
-export const PLUGIN_VERSION = "2.4.1";
+export const PLUGIN_VERSION = "2.5.0";
 export const TOOL_NAME = "token_saver";
 export const RPC_ID = "softart-token-saver";
 export const PRESET_NAMES = Object.freeze(["off", "lite", "full", "ultra"]);
@@ -62,6 +62,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   autoPreset: Object.freeze({ enabled: false }),
   // 30-day spend guardrail in USD (0 = off): the band toasts when crossed.
   guardrailMonthlyUsd: 0,
+  // Convert attached/read documents to Markdown via the local markitdown CLI.
+  markitdown: Object.freeze({ enabled: false }),
   strategies: Object.freeze({
     dedupe: Object.freeze({ enabled: true }),
     supersededReads: Object.freeze({ enabled: true }),
@@ -86,7 +88,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     maxChars: 18000,
   }),
   nav: Object.freeze({ enabled: true }),
-  memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 8, relevanceGate: true }),
+  memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 8, relevanceGate: true, brain: true, autoSync: true }),
 });
 
 // Mode presets shown in the band (off / lite / full / ultra). Explicit options
@@ -119,7 +121,7 @@ export const PRESETS = Object.freeze({
       maxChars: 18000,
     }),
     nav: Object.freeze({ enabled: false }),
-    memory: Object.freeze({ enabled: false, injectDigest: false, maxDigestItems: 8, relevanceGate: false }),
+    memory: Object.freeze({ enabled: false, injectDigest: false, maxDigestItems: 8, relevanceGate: false, brain: false, autoSync: false }),
     cacheStablePrefix: false,
     autoPreset: Object.freeze({ enabled: false }),
   }),
@@ -151,7 +153,7 @@ export const PRESETS = Object.freeze({
       maxChars: 18000,
     }),
     nav: Object.freeze({ enabled: false }),
-    memory: Object.freeze({ enabled: true, injectDigest: false, maxDigestItems: 6, relevanceGate: false }),
+    memory: Object.freeze({ enabled: true, injectDigest: false, maxDigestItems: 6, relevanceGate: false, brain: false, autoSync: false }),
     cacheStablePrefix: false,
     autoPreset: Object.freeze({ enabled: false }),
   }),
@@ -182,7 +184,7 @@ export const PRESETS = Object.freeze({
       maxChars: 18000,
     }),
     nav: Object.freeze({ enabled: true }),
-    memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 8, relevanceGate: true }),
+    memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 8, relevanceGate: true, brain: true, autoSync: true }),
     cacheStablePrefix: true,
     autoPreset: Object.freeze({ enabled: false }),
   }),
@@ -213,7 +215,7 @@ export const PRESETS = Object.freeze({
       maxChars: 8000,
     }),
     nav: Object.freeze({ enabled: true }),
-    memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 12, relevanceGate: true }),
+    memory: Object.freeze({ enabled: true, injectDigest: true, maxDigestItems: 12, relevanceGate: true, brain: true, autoSync: true }),
     cacheStablePrefix: true,
     autoPreset: Object.freeze({ enabled: false }),
   }),
@@ -320,6 +322,7 @@ export function resolveConfig(raw, warn = () => {}) {
     "cacheStablePrefix",
     "autoPreset",
     "guardrailMonthlyUsd",
+    "markitdown",
   ]);
   for (const key of Object.keys(input)) {
     if (!known.has(key)) warn(`options.${key} is not a recognized option and was ignored`);
@@ -372,6 +375,7 @@ export function resolveConfig(raw, warn = () => {}) {
     ),
     excludedPaths: readStringArray(input.excludedPaths, [], "excludedPaths", warn),
     guardrailMonthlyUsd: readInt(input.guardrailMonthlyUsd, 0, "guardrailMonthlyUsd", 0, warn),
+    markitdown: { enabled: false },
     cacheStablePrefix: readBool(
       input.cacheStablePrefix,
       base.cacheStablePrefix ?? false,
@@ -553,6 +557,22 @@ export function resolveConfig(raw, warn = () => {}) {
         "memory.relevanceGate",
         warn,
       ),
+      brain: readBool(source.brain, base.memory.brain ?? false, "memory.brain", warn),
+      autoSync: readBool(source.autoSync, base.memory.autoSync ?? false, "memory.autoSync", warn),
+    };
+  }
+
+  // --- markitdown -----------------------------------------------------------
+  {
+    let source = {};
+    const value = input.markitdown;
+    if (value === undefined) source = {};
+    else if (typeof value === "boolean") source = { enabled: value };
+    else if (isObject(value)) source = value;
+    else warn("markitdown must be an object or boolean; using the preset's settings");
+    warnUnknownKeys(source, base.markitdown ?? { enabled: false }, "markitdown", warn);
+    config.markitdown = {
+      enabled: readBool(source.enabled, base.markitdown?.enabled ?? false, "markitdown.enabled", warn),
     };
   }
 
@@ -653,6 +673,59 @@ function matchesCompiledPath(paths, compiled) {
     }
   }
   return false;
+}
+
+const MARKITDOWN_EXTENSIONS = new Set([".pdf", ".docx", ".pptx", ".xlsx", ".xls", ".html", ".htm", ".csv", ".json", ".xml", ".epub"]);
+const MARKITDOWN_MIMES = new Set([
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-excel",
+  "text/html",
+  "application/xhtml+xml",
+  "text/csv",
+  "application/json",
+  "application/xml",
+  "text/xml",
+  "application/epub+zip",
+]);
+
+/** File extension (lowercase, with dot) of a name/URI, or "" when none. */
+export function markitdownExtension(name) {
+  const clean = String(name || "").split(/[?#]/)[0];
+  const match = /\.([a-z0-9]+)$/i.exec(clean);
+  return match ? "." + match[1].toLowerCase() : "";
+}
+
+/** True when a filename or a message file-part looks like a convertible document. */
+export function isMarkitdownDocument(candidate) {
+  if (typeof candidate === "string") return MARKITDOWN_EXTENSIONS.has(markitdownExtension(candidate));
+  if (!candidate || typeof candidate !== "object") return false;
+  const mime = String(candidate.mime ?? "").trim().toLowerCase();
+  if (MARKITDOWN_MIMES.has(mime)) return true;
+  const label = candidate.name ?? candidate.filename ?? candidate.uri ?? candidate.url ?? candidate.path ?? "";
+  return MARKITDOWN_EXTENSIONS.has(markitdownExtension(label));
+}
+
+/** Local filesystem path carried by a file part (file:// URI or path-ish fields). */
+export function localPathFromFilePart(part) {
+  if (!part || typeof part !== "object") return null;
+  const uri = part.uri ?? part.url;
+  if (typeof uri === "string" && uri.startsWith("file://")) {
+    try {
+      let pathname = decodeURIComponent(new URL(uri).pathname);
+      if (/^\/[a-zA-Z]:/.test(pathname)) pathname = pathname.slice(1);
+      return pathname || null;
+    } catch {
+      return null;
+    }
+  }
+  for (const key of ["path", "filepath", "filePath", "filename", "name"]) {
+    const value = part[key];
+    if (typeof value === "string" && value.trim() && (/[\\/]/.test(value) || markitdownExtension(value))) return value.trim();
+  }
+  return null;
 }
 
 export function estimateTokens(text) {
@@ -1159,10 +1232,24 @@ export function createOptimizerStats() {
   const optimizer = {
     savedTokens: 0,
     calls: 0,
+    checked: {},
     lastAt: null,
   };
-  for (const kind of OPTIMIZER_KINDS) optimizer[kind] = 0;
+  for (const kind of OPTIMIZER_KINDS) {
+    optimizer[kind] = 0;
+    optimizer.checked[kind] = 0;
+  }
   return optimizer;
+}
+
+/** Count an optimizer evaluation that did not shrink anything (vs never ran). */
+export function noteOptimizerCheck(stats, kind) {
+  if (!stats) return stats;
+  if (!stats.optimizer) stats.optimizer = createOptimizerStats();
+  const optimizer = stats.optimizer;
+  if (!optimizer.checked || typeof optimizer.checked !== "object") optimizer.checked = {};
+  if (typeof optimizer.checked[kind] === "number") optimizer.checked[kind] += 1;
+  return stats;
 }
 
 export function createSessionStats(now = Date.now()) {
@@ -1185,6 +1272,7 @@ export function createSessionStats(now = Date.now()) {
     cacheDedupedParts: 0,
     autoSwitches: 0,
     autoLast: null,
+    nudgedTools: false,
     last: null,
   };
 }
@@ -1203,6 +1291,51 @@ export function recordOptimization(stats, kind, savedTokens = 0) {
   }
   optimizer.lastAt = Date.now();
   return stats;
+}
+
+// --- Local-brain health counters (live, process-wide) ----------------------
+export function createBrainHealth() {
+  return {
+    autoSyncs: 0,
+    lastAutoSyncAt: null,
+    lastSyncAt: null,
+    lastSyncAdded: 0,
+    lastSyncUpdated: 0,
+    recallRequests: 0,
+    injectedRequests: 0,
+    lastRecallAt: null,
+    lastRecallInjected: 0,
+    lastRecallTotal: 0,
+    pickerLast: null,
+  };
+}
+
+export function noteBrainSync(health, { added = 0, updated = 0, at = Date.now(), auto = false } = {}) {
+  if (!health) return health;
+  health.lastSyncAt = at;
+  health.lastSyncAdded = Math.max(0, Math.floor(added) || 0);
+  health.lastSyncUpdated = Math.max(0, Math.floor(updated) || 0);
+  if (auto) {
+    health.autoSyncs = (health.autoSyncs || 0) + 1;
+    health.lastAutoSyncAt = at;
+  }
+  return health;
+}
+
+export function noteBrainRecall(health, { injected = 0, total = 0, at = Date.now(), gated = true } = {}) {
+  if (!health || !gated) return health;
+  health.recallRequests = (health.recallRequests || 0) + 1;
+  if (injected > 0) health.injectedRequests = (health.injectedRequests || 0) + 1;
+  health.lastRecallAt = at;
+  health.lastRecallInjected = Math.max(0, Math.floor(injected) || 0);
+  health.lastRecallTotal = Math.max(0, Math.floor(total) || 0);
+  return health;
+}
+
+export function noteBrainPick(health, result, at = Date.now()) {
+  if (!health) return health;
+  health.pickerLast = { at, result: String(result || "unknown") };
+  return health;
 }
 
 export function recordDispatch(stats, dispatchStats, now = Date.now()) {

@@ -1,9 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  createBrainHealth,
   createSessionStats,
+  isMarkitdownDocument,
+  localPathFromFilePart,
+  noteBrainPick,
+  noteBrainRecall,
+  noteBrainSync,
+  noteOptimizerCheck,
   pruneTranscript,
   recordDispatch,
+  recordOptimization,
   resolveConfig,
 } from "../lib.js";
 import { buildDiffReadResult, compactGenericOutput, compactShellOutput, parseReadOutput } from "../optimize.js";
@@ -27,6 +35,11 @@ test("resolveConfig exposes the new feature flags per preset", () => {
   assert.equal(full.slim.diffReads, true);
   assert.equal(full.shellFilter.failureOnly, false);
   assert.equal(full.memory.relevanceGate, true);
+  assert.equal(full.memory.brain, true);
+  assert.equal(full.memory.autoSync, true);
+  assert.equal(full.markitdown.enabled, false);
+  assert.equal(resolveConfig({ preset: "full", markitdown: true }).markitdown.enabled, true);
+  assert.equal(resolveConfig({ preset: "full", markitdown: { enabled: true } }).markitdown.enabled, true);
   assert.equal(full.cacheStablePrefix, true);
   assert.deepEqual(full.excludedPaths, []);
   assert.equal(full.autoPreset.enabled, false);
@@ -36,6 +49,8 @@ test("resolveConfig exposes the new feature flags per preset", () => {
   assert.equal(ultra.slim.diffReads, true);
 
   const lite = resolveConfig({ preset: "lite" });
+  assert.equal(lite.memory.brain, false);
+  assert.equal(lite.memory.autoSync, false);
   assert.equal(lite.slim.diffReads, false);
   assert.equal(lite.memory.relevanceGate, false);
   assert.equal(lite.cacheStablePrefix, false);
@@ -202,6 +217,51 @@ test("prune stats carry a last-request preview and new config defaults apply", (
   recordDispatch(stats, result.stats);
   assert.equal(stats.lastPreview.length, 1);
   assert.equal(stats.overridePreset, null);
+});
+
+test("optimizer checks distinguish evaluated-but-idle from never-ran, and brain health counters accumulate", () => {
+  const stats = createSessionStats();
+  assert.equal(stats.optimizer.checked.readCompact, 0);
+  noteOptimizerCheck(stats, "readCompact");
+  noteOptimizerCheck(stats, "readCompact");
+  assert.equal(stats.optimizer.checked.readCompact, 2);
+  assert.equal(stats.optimizer.readCompact, 0);
+  recordOptimization(stats, "readCompact", 42);
+  assert.equal(stats.optimizer.readCompact, 1);
+  assert.equal(stats.optimizer.checked.readCompact, 2);
+
+  const health = createBrainHealth();
+  noteBrainSync(health, { added: 3, updated: 1, at: 1000, auto: true });
+  noteBrainSync(health, { added: 2, updated: 0, at: 2000, auto: false });
+  assert.equal(health.autoSyncs, 1);
+  assert.equal(health.lastAutoSyncAt, 1000);
+  assert.equal(health.lastSyncAdded, 2);
+  noteBrainRecall(health, { injected: 2, total: 9, at: 3000 });
+  noteBrainRecall(health, { injected: 0, total: 9, at: 4000 });
+  assert.equal(health.recallRequests, 2);
+  assert.equal(health.injectedRequests, 1);
+  assert.equal(health.lastRecallInjected, 0);
+  noteBrainPick(health, "picked", 5000);
+  assert.equal(health.pickerLast.result, "picked");
+});
+
+test("generic compaction honors a lower line cap", () => {
+  const many = Array.from({ length: 300 }, (_, i) => `line ${i} with some content`).join("\n");
+  const capped = compactGenericOutput(many, { maxLines: 120 });
+  assert.equal(capped.changed, true);
+  assert.ok(capped.text.split("\n").length <= 122, String(capped.text.split("\n").length));
+  assert.match(capped.text, /middle lines omitted/);
+});
+
+test("markitdown document detection covers names, mimes, and file parts", () => {
+  assert.equal(isMarkitdownDocument("report.pdf"), true);
+  assert.equal(isMarkitdownDocument("deck.PPTX"), true);
+  assert.equal(isMarkitdownDocument("notes.md"), false);
+  assert.equal(isMarkitdownDocument({ type: "file", mime: "application/pdf", name: "x" }), true);
+  assert.equal(isMarkitdownDocument({ mime: "image/png", filename: "shot.png" }), false);
+  assert.equal(localPathFromFilePart({ uri: "file:///D:/docs/my%20spec.pdf" }), "D:/docs/my spec.pdf");
+  assert.equal(localPathFromFilePart({ path: "docs/spec.pdf" }), "docs/spec.pdf");
+  assert.equal(localPathFromFilePart({ name: "plain" }), null);
 });
 
 test("memoryDigestRelevant gates by the current query", () => {

@@ -313,7 +313,10 @@ export default plugin.defineWindow((ctx) => {
   // the toggle arrow sets an explicit choice for this window's lifetime.
   let bandCollapsedOverride = null;
   let guardrailAlertedFor = 0;
-  const graphState = { version: 0, loading: false, error: "", result: null, query: "", depth: 2, exporting: false, exportPath: "" };
+  let brainSpaceFilter = "";
+  let brainSelectedId = "";
+  let brainExportUrl = "";
+  let mdHealth = null;
   let lastSession = null;
   let refreshDelay = null;
 
@@ -707,6 +710,263 @@ export default plugin.defineWindow((ctx) => {
     } else {
       changed.Fire();
       Toast.Error("Could not set this session's mode", rpcErrorText(res));
+    }
+  }
+
+  async function brainForgetRpc(id) {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "brainForget", { directory: routed.directory || "", id }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.removed) {
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      Toast.Error("Could not remove that record", rpcErrorText(res));
+    }
+  }
+
+  async function brainForgetDocRpc(path) {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "brainForgetDoc", { directory: routed.directory || "", path }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      Toast.Success("Removed from brain", path + ": " + (payload.removed || 0) + " record(s) removed.");
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      Toast.Error("Could not remove that doc", rpcErrorText(res));
+    }
+  }
+
+  async function brainAddDocRpc(path) {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "brainAddDoc", { directory: routed.directory || "", path }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      Toast.Success(
+        "Doc ingested into brain",
+        path + ": " + (payload.added || 0) + " added · " + (payload.updated || 0) + " updated.",
+      );
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      Toast.Error("Could not ingest " + path, (payload && payload.error) || rpcErrorText(res));
+    }
+  }
+
+  async function markitdownToggleRpc(enabled) {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "setMarkitdownEnabled", { enabled }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      Toast.Success(
+        enabled ? "MarkItDown on" : "MarkItDown off",
+        enabled ? "Documents will convert to Markdown locally before sending." : "Document conversion paused.",
+      );
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      Toast.Error("Could not enable MarkItDown", (payload && payload.error) || rpcErrorText(res));
+    }
+  }
+
+  async function markitdownHealthRpc() {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "markitdownHealth", {}, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.health) {
+      mdHealth = payload.health;
+      changed.Fire();
+      const missing = (payload.health.items || []).filter((item) => item.status !== "ok");
+      if (missing.length > 0) {
+        Toast.Error("Missing requirements", missing[0].label + " — run: " + missing[0].fix);
+      } else {
+        Toast.Success("MarkItDown ready", "CLI, Python, PDF and Office support all OK.");
+      }
+    } else {
+      Toast.Error("Could not check MarkItDown setup", rpcErrorText(res));
+    }
+  }
+
+  async function brainToggleRpc(enabled) {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "setBrainEnabled", { enabled }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      Toast.Success(
+        enabled ? "Local brain enabled" : "Local brain disabled",
+        enabled ? "Automatic recall + doc auto-sync are active." : "Brain recall/auto-sync paused; plain project memory still works.",
+      );
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      Toast.Error("Could not toggle the local brain", rpcErrorText(res));
+    }
+  }
+
+  // Launch-and-poll file picker: the OS dialog runs detached (its result
+  // lands in a temp file), so no single RPC has to block while it's open.
+  // Best-effort in-app browser open: probe host services/commands that may
+  // expose tab opening. Returns true when something accepted the URL.
+  function tryOpenInAppBrowser(url) {
+    const attempts = [];
+    for (const name of ["Browser", "Tabs", "BrowserTabs", "Preview", "Webview"]) {
+      let svc = null;
+      try {
+        svc = ctx.GetService(name);
+      } catch (err) {
+        svc = null;
+      }
+      if (!svc) continue;
+      for (const method of ["Open", "OpenTab", "Navigate", "Show", "OpenUrl", "OpenURL", "OpenPreview"]) {
+        if (typeof svc[method] === "function") attempts.push(() => svc[method](url));
+      }
+    }
+    if (Layout) {
+      for (const method of ["OpenBrowser", "OpenTab", "OpenUrl", "OpenURL"]) {
+        if (typeof Layout[method] === "function") attempts.push(() => Layout[method](url));
+      }
+    }
+    for (const attempt of attempts) {
+      try {
+        const result = attempt();
+        if (result && typeof result.catch === "function") result.catch(() => {});
+        return true;
+      } catch (err) {
+        // Try the next candidate.
+      }
+    }
+    for (const cmd of ["browser.open", "browser.openTab", "preview.open", "tab.open", "webview.open"]) {
+      try {
+        if (Commands.Run(cmd, url)) return true;
+      } catch (err) {
+        // Unknown command — fall through to the OS browser.
+      }
+    }
+    return false;
+  }
+
+  async function brainGraphExportRpc() {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "brainGraphExport", { directory: "" }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      brainExportUrl = payload.url || payload.path || "";
+      if (brainExportUrl && !tryOpenInAppBrowser(brainExportUrl)) {
+        try {
+          await Server.RpcAsync(RPC_ID, "graphOpenExternal", { target: brainExportUrl }, rpcOptions());
+        } catch (err) {
+          // URL is shown in the popup for manual opening.
+        }
+      }
+      changed.Fire();
+    } else {
+      Toast.Error("Could not export the memory graph", (payload && payload.error) || rpcErrorText(res));
+    }
+  }
+
+  async function pickBrainFileRpc() {
+    let launch = null;
+    try {
+      launch = await Server.RpcAsync(RPC_ID, "brainPickLaunch", {}, rpcOptions());
+    } catch (err) {
+      launch = null;
+    }
+    const started = rpcPayload(launch);
+    if (!launch || !launch.ok || !started || !started.ok) {
+      Toast.Error("Could not open the file picker", (started && started.error) || rpcErrorText(launch));
+      return;
+    }
+    let pickedPath = "";
+    let sawDone = false;
+    for (let attempt = 0; attempt < 180; attempt++) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 1000));
+      let poll = null;
+      try {
+        poll = await Server.RpcAsync(RPC_ID, "brainPickResult", {}, rpcOptions());
+      } catch (err) {
+        poll = null;
+      }
+      const state = rpcPayload(poll);
+      if (poll && poll.ok && state && state.done) {
+        sawDone = true;
+        pickedPath = state.path || "";
+        break;
+      }
+    }
+    if (!sawDone) {
+      Toast.Error("File picker timed out", "No file was selected within 3 minutes — the picker may have failed to open. Try the workspace list below instead.");
+      return;
+    }
+    if (!pickedPath) return; // user cancelled — nothing ingested.
+    let res2 = null;
+    try {
+      res2 = await Server.RpcAsync(RPC_ID, "brainAddExternal", { directory: routed.directory || "", path: pickedPath }, rpcOptions());
+    } catch (err) {
+      res2 = null;
+    }
+    const payload = rpcPayload(res2);
+    if (res2 && res2.ok && payload && payload.ok) {
+      Toast.Success("File ingested into brain", (payload.added || 0) + " added · " + (payload.updated || 0) + " updated.");
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      Toast.Error("Could not ingest that file", (payload && payload.error) || rpcErrorText(res2));
+    }
+  }
+
+  async function syncBrainRpc() {
+    let res = null;
+    try {
+      res = await Server.RpcAsync(RPC_ID, "brainSync", { directory: routed.directory || "" }, rpcOptions());
+    } catch (err) {
+      res = null;
+    }
+    const payload = rpcPayload(res);
+    if (res && res.ok && payload && payload.ok) {
+      Toast.Success(
+        "Local brain synced",
+        (payload.added || 0) + " added · " + (payload.updated || 0) + " updated · " + (payload.files || 0) + " doc(s) scanned.",
+      );
+      status.version += 1;
+      changed.Fire();
+      refreshStatusNow(routed.sessionId);
+    } else {
+      Toast.Error("Could not sync the local brain", rpcErrorText(res));
     }
   }
 
@@ -1333,125 +1593,6 @@ export default plugin.defineWindow((ctx) => {
     );
   }
 
-  async function fetchGraph(query, depth) {
-    graphState.loading = true;
-    graphState.query = query || "";
-    if (depth) graphState.depth = depth;
-    graphState.version++;
-    changed.Fire();
-    let res = null;
-    try {
-      res = await Server.RpcAsync(
-        RPC_ID,
-        "graph",
-        { action: "graph", query: graphState.query, depth: graphState.depth, directory: routed.directory || "" },
-        rpcOptions(),
-      );
-    } catch (err) {
-      res = null;
-    }
-    const payload = rpcPayload(res);
-    graphState.loading = false;
-    if (res && res.ok && payload) {
-      graphState.result = payload;
-      graphState.error = "";
-    } else {
-      graphState.error = rpcErrorText(res);
-    }
-    graphState.version++;
-    changed.Fire();
-  }
-
-  // Best-effort in-app browser open: probe host services/commands that may
-  // expose tab opening. Returns true when something accepted the URL.
-  function tryOpenInAppBrowser(url) {
-    const attempts = [];
-    for (const name of ["Browser", "Tabs", "BrowserTabs", "Preview", "Webview"]) {
-      let svc = null;
-      try {
-        svc = ctx.GetService(name);
-      } catch (err) {
-        svc = null;
-      }
-      if (!svc) continue;
-      for (const method of ["Open", "OpenTab", "Navigate", "Show", "OpenUrl", "OpenURL", "OpenPreview"]) {
-        if (typeof svc[method] === "function") attempts.push(() => svc[method](url));
-      }
-    }
-    if (Layout) {
-      for (const method of ["OpenBrowser", "OpenTab", "OpenUrl", "OpenURL"]) {
-        if (typeof Layout[method] === "function") attempts.push(() => Layout[method](url));
-      }
-    }
-    for (const attempt of attempts) {
-      try {
-        const result = attempt();
-        if (result && typeof result.catch === "function") result.catch(() => {});
-        return true;
-      } catch (err) {
-        // Try the next candidate.
-      }
-    }
-    for (const cmd of ["browser.open", "browser.openTab", "preview.open", "tab.open", "webview.open"]) {
-      try {
-        if (Commands.Run(cmd, url)) return true;
-      } catch (err) {
-        // Unknown command — keep trying / fall back.
-      }
-    }
-    return false;
-  }
-
-  async function exportGraphRpc() {
-    if (graphState.exporting) return;
-    graphState.exporting = true;
-    graphState.version++;
-    changed.Fire();
-    let res = null;
-    try {
-      res = await Server.RpcAsync(
-        RPC_ID,
-        "graphExport",
-        { query: graphState.query, depth: graphState.depth, directory: routed.directory || "" },
-        rpcOptions(),
-      );
-    } catch (err) {
-      res = null;
-    }
-    const payload = rpcPayload(res);
-    graphState.exporting = false;
-    if (res && res.ok && payload && payload.ok) {
-      graphState.exportPath = payload.url || payload.path || "";
-      // Prefer the OpenCode in-app browser; fall back to the OS browser.
-      if (graphState.exportPath && !tryOpenInAppBrowser(graphState.exportPath)) {
-        try {
-          await Server.RpcAsync(RPC_ID, "graphOpenExternal", { target: graphState.exportPath }, rpcOptions());
-        } catch (err) {
-          // The URL is still shown in the panel for manual opening.
-        }
-      }
-    } else {
-      Toast.Error("Could not export the 3D graph", rpcErrorText(res));
-    }
-    graphState.version++;
-    changed.Fire();
-  }
-
-  function openGraph() {
-    // Dedicated Graph panel (separate from the Board); the dialog remains
-    // the fallback when there is no session panel to open.
-    if (routed.sessionId) {
-      try {
-        Layout.OpenPanel("graph", { position: "right", size: 440 });
-      } catch (err) {
-        Dialog.Open("graph");
-      }
-    } else {
-      Dialog.Open("graph");
-    }
-    if (!graphState.result) fetchGraph(graphState.query, graphState.depth);
-  }
-
   function goMeterVersion(go) {
     if (!go) return "nogo";
     return [go.rolling, go.weekly, go.monthly].map((m) => (m ? Math.round(Number(m.percent) || 0) + "@" + (m.resetsAt || 0) : "-")).join(",");
@@ -1484,6 +1625,7 @@ export default plugin.defineWindow((ctx) => {
       goMeterVersion(data && data.goQuota),
       goMeterVersion(goQuota.data),
       data && data.autoPreset ? (data.autoPreset.enabled ? "auto:" + data.autoPreset.state + ":" + (data.autoPreset.switches || 0) : "automanual") : "x",
+      data && data.markitdown ? (data.markitdown.enabled ? "mdon" : "mdoff") : "x",
       data && data.aggregate ? data.aggregate.missedTokens || 0 : 0,
     ].join("|");
   }
@@ -1589,6 +1731,37 @@ export default plugin.defineWindow((ctx) => {
         })(),
         ui.spacer(),
         ui.row({ key: "sa-actions", align: "center", gap: 1, shrink: true }, [
+          (() => {
+            const mdOn = Boolean(data && data.markitdown && data.markitdown.enabled);
+            return ui.row(
+              {
+                key: "sa-band-markitdown",
+                align: "center",
+                justify: "center",
+                gap: 5,
+                px: 8,
+                h: 26,
+                radius: 999,
+                shrink: true,
+                fill: mdOn ? p.primaryHi : "#00000000",
+                border: mdOn ? p.primaryHi : p.hairline,
+                borderWidth: 1,
+                role: "button",
+                label: mdOn ? "MarkItDown conversion on" : "MarkItDown conversion off",
+                help: mdOn
+                  ? "MarkItDown is ON: attached/read documents (PDF, Office, HTML…) convert to Markdown locally before sending. Tap to disable."
+                  : "MarkItDown is OFF: tap to enable local document-to-Markdown conversion (requires the markitdown CLI).",
+                focusable: true,
+                cursor: "pointer",
+                hoverGroup: true,
+                onPress: () => markitdownToggleRpc(!mdOn),
+              },
+              [
+                ui.text("MD", { size: 11, weight: "bold", color: mdOn ? "#111827" : p.muted, hoverGroupColor: mdOn ? "#111827" : p.text, noWrap: true }),
+                ui.box({ w: 6, h: 6, radius: 3, shrink: true, fill: mdOn ? "#22c55e" : p.faint }),
+              ],
+            );
+          })(),
           actionButton(p, {
             key: "copy",
             icon: "copy",
@@ -1627,12 +1800,12 @@ export default plugin.defineWindow((ctx) => {
             onPress: () => runCompact(),
           }),
           actionButton(p, {
-            key: "graph",
-            icon: "graph",
-            label: narrow ? "" : "Graph",
-            helpLabel: "Graph visualizer",
-            help: "Open the code graph: callers, callees and paths between symbols, with file:line citations.",
-            onPress: () => openGraph(),
+            key: "brain",
+            icon: "brain",
+            label: narrow ? "" : "Brain",
+            helpLabel: "Local brain",
+            help: "Local brain popup: sync/drop workspace docs into cross-session memory (100% on disk, no cloud).",
+            onPress: () => Dialog.Open("brain"),
           }),
           bandToggleButton(p, collapsed),
         ]),
@@ -1898,7 +2071,9 @@ export default plugin.defineWindow((ctx) => {
     ];
     for (const layer of LAYER_META) {
       const count = Number(optimizer[layer.id]) || 0;
-      chips.push(chip(p, "sa-layer-" + layer.id, layer.label, count > 0 ? count + "×" : "unused", count > 0));
+      const checked = optimizer.checked ? Number(optimizer.checked[layer.id]) || 0 : 0;
+      const chipText = count > 0 ? count + "×" : checked > 0 ? "checked " + checked + "× · 0 saved" : "unused";
+      chips.push(chip(p, "sa-layer-" + layer.id, layer.label, chipText, count > 0));
     }
     const layerSection = ui.row({ key: "sa-layer-chips", w: "full", gap: 7, wrap: true }, chips);
 
@@ -2296,429 +2471,480 @@ export default plugin.defineWindow((ctx) => {
     ].join("|");
   }
 
-  function buildGraph(view, p) {
+  function buildBrain(view, p) {
     const header = ui.dialogHeader({
-      title: "Graph Visualizer",
-      description: "Callers, callees and paths across the indexed workspace — click any node to re-center.",
+      title: "Local Brain",
+      description: "HeyBrain-style shared memory, 100% local — cross-session recall with spaces and links, no cloud or API key.",
     });
-    const result = graphState.result;
-    const center = result && result.center ? result.center : null;
-    const baseOf = (path) => String(path || "").split("/").pop() || String(path || "");
-    const shortPath = (path) => {
-      const parts = String(path || "").split("/").filter(Boolean);
-      return parts.length > 2 ? parts.slice(-2).join("/") : String(path || "");
-    };
-    const labelOf = (id) => {
-      const s = String(id || "");
-      const i = s.lastIndexOf(":");
-      const name = i > 0 ? s.slice(i + 1) : s;
-      return name.split("/").pop() || s;
-    };
-
-    const depthRow = ui.row({ key: "sa-graph-depth", align: "center", gap: 6, wrap: true }, [
-      ui.text("DEPTH", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
-      ...[1, 2, 3].map((d) =>
-        ui.button({
-          key: "sa-graph-depth-" + d,
-          text: String(d),
-          variant: graphState.depth === d ? "neutral" : "ghost",
-          size: "small",
-          help: "Graph neighborhood depth " + d,
-          onPress: () => fetchGraph(graphState.query, d),
-        }),
-      ),
-      graphState.loading ? ui.text("querying graph…", { size: 11, color: p.muted }) : null,
-    ]);
-
-    const hubRow =
-      result && Array.isArray(result.hubs) && result.hubs.length > 0
-        ? ui.row({ key: "sa-graph-hubs", align: "center", gap: 6, wrap: true }, [
-            ui.text("HUBS", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
-            ...result.hubs.slice(0, 6).map((hub) =>
-              ui.button({
-                key: "sa-graph-hub-" + hub.id,
-                text: hub.label + " · " + baseOf(hub.id.slice(0, Math.max(0, hub.id.lastIndexOf(":")))),
-                variant: "ghost",
-                size: "small",
-                help: "Center the graph on " + hub.id + " (" + hub.degree + " edges)",
-                onPress: () => fetchGraph(hub.id, graphState.depth),
-              }),
-            ),
-          ])
-        : null;
-
-    // Branching tree-graph inside the popup: directed caller/callee trees
-    // with connector glyphs and confidence dots (green EXTRACTED, amber
-    // AMBIGUOUS). The host GUI has no canvas, so this is the graph rendering.
-    const nodeById = {};
-    ((result && result.nodes) || []).forEach((n) => {
-      nodeById[n.id] = n;
-    });
-    if (center && !nodeById[center.id]) nodeById[center.id] = center;
-    const outOf = {};
-    const inOf = {};
-    ((result && result.edges) || []).forEach((e) => {
-      if (!outOf[e.from]) outOf[e.from] = [];
-      if (!inOf[e.to]) inOf[e.to] = [];
-      outOf[e.from].push(e);
-      inOf[e.to].push(e);
-    });
-    const treeNodeRow = (node, prefix, isLast, edge, rowKey) =>
-      ui.row({ key: rowKey, align: "start", gap: 4, w: "full", shrink: true }, [
-        ui.text(prefix + (isLast ? "└─ " : "├─ "), { size: 11, color: p.faint, mono: true, noWrap: true, shrink: true }),
-        ui.box({ w: 6, h: 6, radius: 3, mt: 7, shrink: true, fill: edge && edge.confidence === "AMBIGUOUS" ? "#f59e0b" : p.accent }),
-        ui.col({ gap: 0, grow: 1, shrink: true }, [
-          ui.button({
-            key: "sa-graph-treenode-" + node.id + "-" + rowKey,
-            text: node.label,
-            variant: "ghost",
-            size: "small",
-            help: node.path + ":" + node.line + " [" + (edge ? edge.confidence : "EXTRACTED") + "] — click to center",
-            onPress: () => fetchGraph(node.id, graphState.depth),
-          }),
-          ui.text(baseOf(node.path), { size: 9.5, color: p.faint, mono: true, noWrap: true, truncate: true, shrink: true, w: "full" }),
-        ]),
-      ]);
-    const buildTreeRows = (dir) => {
-      if (!center) return [];
-      const rows = [];
-      const seen = new Set([center.id]);
-      const walk = (id, prefix, depth) => {
-        const edges = (dir === "out" ? outOf[id] : inOf[id]) || [];
-        const childIds = [];
-        const seenChild = new Set();
-        for (const e of edges) {
-          const cid = dir === "out" ? e.to : e.from;
-          if (seen.has(cid) || seenChild.has(cid)) continue;
-          seenChild.add(cid);
-          childIds.push(cid);
-        }
-        childIds.slice(0, 6).forEach((cid, idx) => {
-          const node = nodeById[cid];
-          if (!node) return;
-          seen.add(cid);
-          const edge = edges.find((e) => (dir === "out" ? e.to : e.from) === cid);
-          const last = idx === Math.min(childIds.length, 6) - 1;
-          rows.push(treeNodeRow(node, prefix, last, edge, "sa-tree-" + dir + "-" + rows.length));
-          if (depth < graphState.depth) walk(cid, prefix + (last ? "   " : "│  "), depth + 1);
-        });
-        if (childIds.length > 6) {
-          rows.push(
-            ui.text(prefix + "└─ +" + (childIds.length - 6) + " more", {
-              key: "sa-tree-more-" + dir + "-" + rows.length,
-              size: 10,
-              color: p.faint,
-              mono: true,
-            }),
-          );
-        }
-      };
-      walk(center.id, "", 1);
-      return rows;
-    };
-    const treeColumn = (title, dir) => {
-      const direct = dir === "out" ? (result.callees || []) : (result.callers || []);
-      const rows = buildTreeRows(dir);
-      const capped = rows.slice(0, 28);
-      if (rows.length > 28) {
-        capped.push(
-          ui.text("+" + (rows.length - 28) + " more node(s) — re-center to explore", {
-            key: "sa-tree-cap-" + dir,
-            size: 10,
-            color: p.faint,
-          }),
-        );
-      }
-      return ui.col({ gap: 5, grow: 1, shrink: true, minW: 125 }, [
-        ui.text(title + " (" + direct.length + ")", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
-        ...(capped.length > 0 ? capped : [ui.text("none", { size: 11.5, color: p.faint })]),
-      ]);
-    };
-
-    const columns = center
-      ? ui.row({ key: "sa-graph-cols", w: "full", align: "start", gap: 6 }, [
-          treeColumn("CALLERS", "in"),
-          ui.text("→", { size: 16, weight: "bold", color: p.primaryHi, mt: 26 }),
-          ui.col(
-            {
-              key: "sa-graph-center",
-              w: 168,
-              shrink: true,
-              gap: 3,
-              pad: 12,
-              radius: 14,
-              gradient: p.heroGradient,
-              angle: 135,
-              border: p.primaryLine,
-              borderWidth: 1,
-              mt: 18,
-            },
-            [
-              ui.text(center.label, { size: 15, weight: "bold", color: p.text, wrap: true }),
-              ui.text(shortPath(center.path) + (center.line ? ":" + center.line : ""), { size: 10, color: p.muted, mono: true, wrap: true }),
-              ui.text(
-                center.kind + " · " + ((result.callers || []).length + (result.callees || []).length) + " direct edge(s)",
-                { size: 10.5, color: p.primaryHi, weight: "semibold" },
-              ),
-            ],
-          ),
-          ui.text("→", { size: 16, weight: "bold", color: p.primaryHi, mt: 26 }),
-          treeColumn("CALLEES", "out"),
-        ])
-      : null;
-
-    // Evidence with short citations (basename:line) and duplicate hops collapsed.
-    const evidenceLines = (() => {
-      if (!result) return [];
-      const head = center
-        ? [
-            "Graph around " + center.label + " (" + shortPath(center.path) + (center.line ? ":" + center.line : "") + ") — depth " + graphState.depth +
-              ": " + ((result.stats && result.stats.nodes) || "?") + " node(s), " + ((result.stats && result.stats.edges) || "?") + " edge(s)",
-          ]
-        : [];
-      const seen = new Set();
-      const body = [];
-      for (const edge of result.edges || []) {
-        const line = "  " + labelOf(edge.from) + " -> " + labelOf(edge.to) + " " + baseOf(edge.file) + ":" + edge.line + " [" + edge.confidence + "]";
-        if (seen.has(line)) continue;
-        seen.add(line);
-        body.push(line);
-        if (body.length >= 60) break;
-      }
-      return body.length > 0 ? [...head, ...body] : result.lines || [];
-    })();
-    const linesCard =
-      evidenceLines.length > 0
-        ? ui.col({ key: "sa-graph-lines", w: "full", gap: 5, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
-            ui.text("GRAPH EVIDENCE", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
-            ...evidenceLines.map((line, index) => ui.text(line, { size: 11, color: p.textSoft, mono: true, wrap: true, w: "full" })),
-          ])
-        : null;
-
-    const exportRow = ui.row({ key: "sa-graph-export", align: "center", gap: 8, wrap: true }, [
-      ui.button({
-        key: "sa-graph-3d",
-        text: graphState.exporting ? "Building 3D…" : "Interactive 3D view",
-        icon: "graph",
-        variant: "neutral",
-        size: "small",
-        help: "Generate an interactive 3D graph page (Three.js) for this workspace and save it to open in your browser",
-        onPress: () => exportGraphRpc(),
-      }),
-      graphState.exportPath
-        ? ui.text(
-            (graphState.exportPath.startsWith("http") ? "Open: " : "Saved to: ") + graphState.exportPath,
-            { size: 10.5, color: p.muted, mono: true, wrap: true },
-          )
-        : ui.text("Serves the 3D graph locally in memory (nothing written to disk) and opens it in your default browser.", { size: 10.5, color: p.faint, wrap: true }),
-    ]);
-
-    const bodyChildren = [
-      depthRow,
-      exportRow,
-      hubRow,
-      graphState.error ? ui.text(graphState.error, { size: 12, color: p.danger, wrap: true }) : null,
-      !result && !graphState.loading ? ui.text("Loading the workspace graph…", { size: 12, color: p.muted }) : null,
-      columns,
-      linesCard,
-    ];
-    const body = ui.col({ key: "sa-graph-body", w: "full", gap: 12, px: 14, pb: 14 }, bodyChildren);
-    return ui.frame({ key: "sa-graph", w: "full", h: "full", gap: 11, focusReturn: "sa-act-graph" }, [header, body, dialogFooter(p)]);
-  }
-
-  // Shared tree rows for the board's stacked graph section.
-  function graphTreeRows(p, dir) {
-    const result = graphState.result;
-    const center = result && result.center ? result.center : null;
-    if (!result || !center) return [];
-    const nodeById = {};
-    (result.nodes || []).forEach((n) => {
-      nodeById[n.id] = n;
-    });
-    if (!nodeById[center.id]) nodeById[center.id] = center;
-    const outOf = {};
-    const inOf = {};
-    (result.edges || []).forEach((e) => {
-      if (!outOf[e.from]) outOf[e.from] = [];
-      if (!inOf[e.to]) inOf[e.to] = [];
-      outOf[e.from].push(e);
-      inOf[e.to].push(e);
-    });
-    const rows = [];
-    const seen = new Set([center.id]);
-    const walk = (id, prefix, depth) => {
-      const edges = (dir === "out" ? outOf[id] : inOf[id]) || [];
-      const childIds = [];
-      const seenChild = new Set();
-      for (const e of edges) {
-        const cid = dir === "out" ? e.to : e.from;
-        if (seen.has(cid) || seenChild.has(cid)) continue;
-        seenChild.add(cid);
-        childIds.push(cid);
-      }
-      childIds.slice(0, 6).forEach((cid, idx) => {
-        const node = nodeById[cid];
-        if (!node) return;
-        seen.add(cid);
-        const edge = edges.find((e) => (dir === "out" ? e.to : e.from) === cid);
-        const last = idx === Math.min(childIds.length, 6) - 1;
-        rows.push(
-          ui.row({ key: "sa-board-tree-" + dir + "-" + rows.length, align: "start", gap: 4, w: "full", shrink: true }, [
-            ui.text(prefix + (last ? "└─ " : "├─ "), { size: 11, color: p.faint, mono: true, noWrap: true, shrink: true }),
-            ui.box({ w: 6, h: 6, radius: 3, mt: 7, shrink: true, fill: edge && edge.confidence === "AMBIGUOUS" ? "#f59e0b" : p.accent }),
-            ui.col({ gap: 0, grow: 1, shrink: true }, [
-              ui.button({
-                key: "sa-board-treenode-" + node.id + "-" + rows.length,
-                text: node.label,
-                variant: "ghost",
-                size: "small",
-                help: node.path + ":" + node.line + " [" + (edge ? edge.confidence : "EXTRACTED") + "] — click to center",
-                onPress: () => fetchGraph(node.id, graphState.depth),
-              }),
-              ui.text(baseOfPath(node.path), { size: 9.5, color: p.faint, mono: true, noWrap: true, truncate: true, shrink: true, w: "full" }),
-            ]),
-          ]),
-        );
-        if (depth < graphState.depth) walk(cid, prefix + (last ? "   " : "│  "), depth + 1);
-      });
-    };
-    walk(center.id, "", 1);
-    return rows;
-  }
-
-  function baseOfPath(path) {
-    return String(path || "").split("/").pop() || String(path || "");
-  }
-
-  function graphPanelSection(p) {
-    const result = graphState.result;
-    const center = result && result.center ? result.center : null;
-    const child = [];
-    child.push(
-      ui.row({ key: "sa-board-graph-controls", align: "center", gap: 6, wrap: true }, [
-        ui.text("DEPTH", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
-        ...[1, 2, 3].map((d) =>
-          ui.button({
-            key: "sa-board-graph-depth-" + d,
-            text: String(d),
-            variant: graphState.depth === d ? "neutral" : "ghost",
-            size: "small",
-            help: "Graph neighborhood depth " + d,
-            onPress: () => fetchGraph(graphState.query, d),
-          }),
-        ),
-        ui.button({
-          key: "sa-board-graph-3d",
-          text: graphState.exporting ? "Building 3D…" : "Interactive 3D",
-          icon: "graph",
-          variant: "neutral",
-          size: "small",
-          help: "Generate an interactive 3D graph page (Three.js) to open in your browser",
-          onPress: () => exportGraphRpc(),
-        }),
-        graphState.loading ? ui.text("querying graph…", { size: 11, color: p.muted }) : null,
-      ]),
-    );
-    if (graphState.exportPath) {
-      child.push(
-        ui.text((graphState.exportPath.startsWith("http") ? "Open: " : "3D saved to: ") + graphState.exportPath, {
-          key: "sa-board-graph-exportpath",
-          size: 10,
+    const data = status.data;
+    if (!data) {
+      if (!status.error && !status.inflight) refreshStatusNow(routed.sessionId);
+      const loadingCard = ui.col({ key: "sa-brain-loading", pad: 16, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+        ui.text(status.error ? "Brain status unavailable." : "Loading brain status…", { size: 12.5, color: p.muted }),
+        ui.text(status.error || "Waiting for the Token Saver server half to answer — this only shows right after a window/session switch.", {
+          size: 11,
           color: p.faint,
-          mono: true,
           wrap: true,
         }),
-      );
+      ]);
+      return ui.frame({ w: "full", h: "full", gap: 12, focusReturn: "sa-act-brain" }, [header, loadingCard, dialogFooter(p)]);
     }
-    if (graphState.error) {
-      child.push(ui.text(graphState.error, { key: "sa-board-graph-error", size: 11.5, color: p.danger, wrap: true }));
-    }
-    if (!center) {
-      child.push(
-        ui.text(
-          graphState.loading ? "Querying the workspace graph…" : "No graph yet — open Graph in the band or click a hub node: callers/callees tree of your workspace code graph appears here.",
-          { key: "sa-board-graph-empty", size: 11.5, color: p.muted, wrap: true },
-        ),
-      );
-      return ui.col({ key: "sa-board-graph", w: "full", gap: 8 }, child);
-    }
-    if (Array.isArray(result.hubs) && result.hubs.length > 0) {
-      child.push(
-        ui.row({ key: "sa-graph-panel-hubs", align: "center", gap: 6, wrap: true }, [
-          ui.text("HUBS", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
-          ...result.hubs.slice(0, 6).map((hub) =>
+    const brain = data.brain || null;
+    const brainOn = Boolean(data.features && data.features.brain);
+    const gate = data.session && data.session.memoryGate ? data.session.memoryGate : null;
+    const spacesText =
+      brain && brain.spaces
+        ? Object.keys(brain.spaces)
+            .slice(0, 8)
+            .map((s) => s + " " + brain.spaces[s])
+            .join(" · ")
+        : "";
+    const recent = Array.isArray(data.brainRecent) ? data.brainRecent : [];
+    const recentShown = brainSpaceFilter ? recent.filter((r) => r.space === brainSpaceFilter) : recent;
+    const spaces = Array.isArray(data.brainSpaces) ? data.brainSpaces : [];
+    const docs = Array.isArray(data.brainDocs) ? data.brainDocs : [];
+    const health = data.brainHealth || null;
+    const coveredDocs = docs.filter((d) => d.ingested > 0).length;
+    const newestTs = recent.length > 0 ? recent[0].ts : 0;
+    const autoSyncOn = Boolean(data.config && data.config.memory && data.config.memory.autoSync);
+    const toneColor = { ok: "#22c55e", warn: "#f59e0b", bad: p.danger, idle: p.faint };
+    const healthRows = [
+      { name: "Brain enabled", expected: "On (preset or toggle)", actual: brainOn ? "On" : "Off", tone: brainOn ? "ok" : "bad" },
+      {
+        name: "Auto-sync docs",
+        expected: "Runs once per project",
+        actual: !autoSyncOn ? "Off in config" : health && health.lastAutoSyncAt ? "ran " + fmtAgo(health.lastAutoSyncAt) + " · " + health.autoSyncs + " run(s)" : "pending first request",
+        tone: !autoSyncOn ? "warn" : health && health.lastAutoSyncAt ? "ok" : "warn",
+      },
+      { name: "Doc coverage", expected: "≥1 workspace doc ingested", actual: coveredDocs + "/" + docs.length + " docs", tone: coveredDocs > 0 ? "ok" : "warn" },
+      {
+        name: "Recall injection",
+        expected: "Injects when relevant",
+        actual: health ? health.injectedRequests + "/" + health.recallRequests + " requests · last " + health.lastRecallInjected : "no data",
+        tone: health && health.injectedRequests > 0 ? "ok" : health && health.recallRequests > 0 ? "warn" : "idle",
+      },
+      {
+        name: "File picker",
+        expected: "Opens and ingests",
+        actual: health && health.pickerLast ? health.pickerLast.result + " · " + fmtAgo(health.pickerLast.at) : "not tried yet",
+        tone: health && health.pickerLast && health.pickerLast.result === "picked" ? "ok" : health && health.pickerLast ? "warn" : "idle",
+      },
+      {
+        name: "Sync freshness",
+        expected: "Last sync recent",
+        actual: health && health.lastSyncAt ? fmtAgo(health.lastSyncAt) + " · +" + health.lastSyncAdded + " ~" + health.lastSyncUpdated : "never synced",
+        tone: health && health.lastSyncAt ? "ok" : "warn",
+      },
+      {
+        name: "Memory freshness",
+        expected: "Newest record < 7 days",
+        actual: newestTs ? fmtAgo(newestTs) : "no records",
+        tone: newestTs && Date.now() - newestTs < 7 * 86400000 ? "ok" : newestTs ? "warn" : "idle",
+      },
+      {
+        name: "Links",
+        expected: ">0 once records grow",
+        actual: brain ? String(brain.links) : "0",
+        tone: !brain || brain.total < 10 ? "idle" : brain.links > 0 ? "ok" : "warn",
+      },
+    ];
+    const quickAdd = (key, label, path) =>
+      ui.button({
+        key: key,
+        text: label,
+        variant: "neutral",
+        size: "small",
+        help: "Ingest " + path + " into the project brain",
+        onPress: () => brainAddDocRpc(path),
+      });
+    const statTiles = brain
+      ? ui.row({ key: "sa-brain-tiles", w: "full", gap: 8, wrap: true }, [
+          miniStat(p, "btotal", "TOTAL", String(brain.total)),
+          miniStat(p, "bproject", "PROJECT", String(brain.project)),
+          miniStat(p, "bglobal", "GLOBAL", String(brain.global)),
+          miniStat(p, "blinks", "LINKS", String(brain.links)),
+        ])
+      : null;
+    // Memory graph: records grouped by space, each space its own color
+    // (same palette/hash as the 3D memory export). Click a node for details.
+    const BRAIN_PALETTE = ["#60a5fa", "#34d399", "#f472b6", "#fbbf24", "#a78bfa", "#fb7185", "#38bdf8", "#4ade80", "#fca5a5", "#93c5fd", "#fda4af", "#6ee7b7"];
+    const spaceColor = (space) => {
+      let h = 0;
+      const s = String(space || "workspace");
+      for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+      return BRAIN_PALETTE[Math.abs(h) % BRAIN_PALETTE.length];
+    };
+    const allGraphRecords = Array.isArray(data.brainRecords) ? data.brainRecords : [];
+    const graphSpaces = (Array.isArray(data.brainSpaces) ? data.brainSpaces : []).filter((sp) => sp.total > 0);
+    const visibleGraphRecords = brainSpaceFilter ? allGraphRecords.filter((r) => r.space === brainSpaceFilter) : allGraphRecords;
+    const selectedRecord = brainSelectedId ? allGraphRecords.find((r) => r.id === brainSelectedId) : null;
+    const graphColumns = graphSpaces
+      .filter((sp) => !brainSpaceFilter || sp.space === brainSpaceFilter)
+      .map((sp) => {
+        const recs = visibleGraphRecords.filter((r) => r.space === sp.space).slice(0, 10);
+        return ui.col({ key: "sa-brain-graph-col-" + sp.space, w: 172, shrink: true, gap: 6 }, [
+          ui.row({ key: "sa-brain-graph-colhead-" + sp.space, w: "full", align: "center", gap: 6 }, [
+            ui.box({ w: 9, h: 9, radius: 4, shrink: true, fill: spaceColor(sp.space) }),
+            ui.text(sp.space, { size: 12, weight: "bold", color: p.text, noWrap: true, truncate: true, shrink: true, grow: 1 }),
+            ui.text(String(sp.total), { size: 10, color: p.faint, tabular: true, noWrap: true }),
+          ]),
+          ...recs.map((rec) =>
+            ui.col({ key: "sa-brain-graph-node-" + rec.id, gap: 1, w: "full", shrink: true }, [
+              ui.row({ key: "sa-brain-graph-noderow-" + rec.id, align: "start", gap: 6, w: "full" }, [
+                ui.box({ w: 7, h: 7, radius: 3, mt: 6, shrink: true, fill: spaceColor(sp.space) }),
+                ui.button({
+                  key: "sa-brain-graph-nodebtn-" + rec.id,
+                  text: rec.title.length > 26 ? rec.title.slice(0, 25) + "…" : rec.title,
+                  variant: brainSelectedId === rec.id ? "neutral" : "ghost",
+                  size: "small",
+                  help: rec.title + " — click for details",
+                  onPress: () => {
+                    brainSelectedId = rec.id;
+                    changed.Fire();
+                  },
+                }),
+              ]),
+              ui.text(
+                rec.source + " · " + (rec.scope === "global" ? "global" : "project") + " · " + fmtAgo(rec.ts) +
+                  (rec.links && rec.links.length ? " · " + rec.links.length + " link(s)" : ""),
+                { size: 9.5, color: p.faint, noWrap: true, truncate: true, shrink: true, w: "full" },
+              ),
+            ]),
+          ),
+          sp.total > recs.length
+            ? ui.text("+" + (sp.total - recs.length) + " more in this space", { key: "sa-brain-graph-more-" + sp.space, size: 10, color: p.faint })
+            : null,
+        ]);
+      });
+    const graphDetail = selectedRecord
+      ? ui.col({ key: "sa-brain-graph-detail", w: "full", gap: 6, pad: 12, radius: 12, fill: p.surface, border: p.primaryLine, borderWidth: 1 }, [
+          ui.row({ key: "sa-brain-graph-detail-head", w: "full", align: "center", gap: 8 }, [
+            ui.box({ w: 10, h: 10, radius: 5, shrink: true, fill: spaceColor(selectedRecord.space) }),
+            ui.text(selectedRecord.title, { size: 13, weight: "bold", color: p.text, wrap: true, grow: 1, shrink: true }),
+          ]),
+          ui.text(
+            selectedRecord.space + " · " + selectedRecord.scope + " · " + selectedRecord.source + " · " + selectedRecord.kind + " · " + fmtAgo(selectedRecord.ts),
+            { size: 10.5, color: p.muted, wrap: true },
+          ),
+          selectedRecord.text ? ui.text(selectedRecord.text, { size: 12, color: p.textSoft, wrap: true, w: "full" }) : null,
+          selectedRecord.files && selectedRecord.files.length
+            ? ui.text("files: " + selectedRecord.files.join(", "), { size: 10.5, color: p.faint, mono: true, wrap: true })
+            : null,
+          selectedRecord.links && selectedRecord.links.length
+            ? ui.row({ key: "sa-brain-graph-links", align: "center", gap: 6, wrap: true }, [
+                ui.text("Linked:", { size: 10.5, color: p.faint }),
+                ...selectedRecord.links
+                  .map((lid) => allGraphRecords.find((r) => r.id === lid))
+                  .filter(Boolean)
+                  .slice(0, 6)
+                  .map((linked) =>
+                    ui.button({
+                      key: "sa-brain-graph-link-" + linked.id,
+                      text: linked.title,
+                      variant: "ghost",
+                      size: "small",
+                      help: "Center this linked record",
+                      onPress: () => {
+                        brainSelectedId = linked.id;
+                        changed.Fire();
+                      },
+                    }),
+                  ),
+              ])
+            : null,
+          ui.row({ key: "sa-brain-graph-actions", align: "center", gap: 6, wrap: true }, [
             ui.button({
-              key: "sa-graph-panel-hub-" + hub.id,
-              text: hub.label + " · " + baseOfPath(hub.id.slice(0, Math.max(0, hub.id.lastIndexOf(":")))),
+              key: "sa-brain-graph-copy",
+              text: "Copy excerpt",
               variant: "ghost",
               size: "small",
-              help: "Center the graph on " + hub.id + " (" + hub.degree + " edges)",
-              onPress: () => fetchGraph(hub.id, graphState.depth),
+              help: "Copy this record's text excerpt to the clipboard",
+              onPress: () => {
+                try {
+                  System.CopyText(selectedRecord.text || selectedRecord.title);
+                } catch (err) {}
+              },
             }),
-          ),
+            ui.button({
+              key: "sa-brain-graph-remove",
+              text: "Remove record",
+              variant: "ghost",
+              size: "small",
+              help: "Remove this record from the brain",
+              onPress: () => brainForgetRpc(selectedRecord.id),
+            }),
+          ]),
+        ])
+      : null;
+    const graphSection = ui.col({ key: "sa-brain-graph", w: "full", gap: 10, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+      ui.row({ key: "sa-brain-graph-head", w: "full", align: "center", gap: 8, wrap: true }, [
+        ui.col({ gap: 0, grow: 1, shrink: true }, [
+          ui.text("MEMORY GRAPH", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+          ui.text("Records grouped by space — color = space, click a node for details.", { size: 10.5, color: p.faint, wrap: true }),
         ]),
-      );
-    }
-    child.push(
-      ui.row({ key: "sa-board-graph-centerrow", w: "full", justify: "center" }, [
-        ui.col(
-          { key: "sa-board-graph-center", w: 240, gap: 3, pad: 12, radius: 14, gradient: p.heroGradient, angle: 135, border: p.primaryLine, borderWidth: 1 },
-          [
-            ui.text(center.label, { size: 15, weight: "bold", color: p.text, wrap: true }),
-            ui.text(shortPathOf(center.path) + (center.line ? ":" + center.line : ""), { size: 10, color: p.muted, mono: true, wrap: true }),
-            ui.text(
-              center.kind + " · " + ((result.callers || []).length + (result.callees || []).length) + " direct edge(s)",
-              { size: 10.5, color: p.primaryHi, weight: "semibold" },
+        ui.button({
+          key: "sa-brain-graph-all",
+          text: "All spaces",
+          variant: brainSpaceFilter === "" ? "neutral" : "ghost",
+          size: "small",
+          help: "Show every space",
+          onPress: () => {
+            brainSpaceFilter = "";
+            changed.Fire();
+          },
+        }),
+      ]),
+      graphSpaces.length > 0
+        ? ui.row({ key: "sa-brain-graph-legend", w: "full", align: "center", gap: 6, wrap: true }, [
+            ...graphSpaces.map((sp) =>
+              ui.button({
+                key: "sa-brain-graph-legend-" + sp.space,
+                text: sp.space + " (" + sp.total + ")",
+                variant: brainSpaceFilter === sp.space ? "neutral" : "ghost",
+                size: "small",
+                help: "Filter the graph to the " + sp.space + " space",
+                onPress: () => {
+                  brainSpaceFilter = brainSpaceFilter === sp.space ? "" : sp.space;
+                  changed.Fire();
+                },
+              }),
             ),
-          ],
+          ])
+        : null,
+      allGraphRecords.length > 0
+        ? ui.row({ key: "sa-brain-graph-cols", w: "full", align: "start", gap: 12, wrap: true }, graphColumns)
+        : ui.text("No records yet — sync docs above and the memory graph will appear here, colored per space.", { size: 11.5, color: p.faint, wrap: true }),
+      graphDetail,
+    ]);
+
+    const body = ui.col({ key: "sa-brain-body", w: "full", gap: 12, px: 14, pb: 14 }, [
+      ui.col(
+        {
+          key: "sa-brain-drop",
+          w: "full",
+          gap: 8,
+          pad: 18,
+          radius: 14,
+          align: "center",
+          fill: p.surface,
+          border: p.primaryLine,
+          borderWidth: 1,
+        },
+        [
+          ui.box(
+            { key: "sa-brain-drop-icon", w: 46, h: 46, radius: 999, align: "center", justify: "center", fill: p.bandFill, border: p.primaryLine, borderWidth: 1 },
+            [ui.icon("brain", { size: 24, color: p.primaryHi })],
+          ),
+          ui.text("Teach the brain from your docs", { size: 15, weight: "bold", color: p.text, align: "center" }),
+          ui.text(
+            "Upload any .md file from disk, pick one from this workspace below, or sync everything at once. Ingested headings become searchable memory — everything stays on this machine.",
+            { size: 11.5, color: p.muted, wrap: true, align: "center", w: "full" },
+          ),
+          ui.row({ key: "sa-brain-actions", align: "center", gap: 8, wrap: true, justify: "center" }, [
+            ui.button({
+              key: "sa-brain-toggle",
+              text: brainOn ? "Local brain: On" : "Local brain: Off",
+              icon: "brain",
+              variant: brainOn ? "neutral" : "ghost",
+              size: "small",
+              help: brainOn
+                ? "Disable the local brain (recall + auto-sync pause; saved records are kept)"
+                : "Enable the local brain (automatic recall and doc auto-sync on full/ultra)",
+              onPress: () => brainToggleRpc(!brainOn),
+            }),
+            ui.button({
+              key: "sa-brain-md-check",
+              text: "Check MarkItDown setup",
+              icon: "refresh",
+              variant: "ghost",
+              size: "small",
+              help: "Verify the markitdown CLI, Python ≥3.11, PDF and Office support on this device; shows the exact install command for anything missing",
+              onPress: () => markitdownHealthRpc(),
+            }),
+            ui.button({
+              key: "sa-brain-upload",
+              text: "Select a file…",
+              icon: "upload",
+              variant: "neutral",
+              size: "small",
+              help: "Open a file picker and ingest the chosen .md/.txt document into the brain",
+              onPress: () => pickBrainFileRpc(),
+            }),
+            ui.button({
+              key: "sa-brain-sync-all",
+              text: "Sync all local docs",
+              icon: "refresh",
+              variant: "ghost",
+              size: "small",
+              help: "Ingest README.md, AGENTS.md and docs/**/*.md from this workspace (deduped)",
+              onPress: () => syncBrainRpc(),
+            }),
+            ui.button({
+              key: "sa-brain-memory-graph",
+              text: "Memory graph 3D",
+              icon: "graph",
+              variant: "ghost",
+              size: "small",
+              help: "Open the brain memory graph (records, spaces, links) as an interactive 3D page",
+              onPress: () => brainGraphExportRpc(),
+            }),
+          ]),
+          brainExportUrl
+            ? ui.text("3D graph: " + brainExportUrl, { size: 10, color: p.faint, mono: true, wrap: true, align: "center", w: "full" })
+            : null,
+          ...(mdHealth && mdHealth.items
+            ? mdHealth.items.map((item, idx) =>
+                ui.row({ key: "sa-brain-md-health-" + idx, w: "full", align: "start", gap: 8 }, [
+                  ui.box({ w: 8, h: 8, radius: 4, mt: 4, shrink: true, fill: item.status === "ok" ? "#22c55e" : "#ef4444" }),
+                  ui.col({ gap: 0, grow: 1, shrink: true }, [
+                    ui.text(item.label + (item.status === "ok" ? " — OK" : " — MISSING"), { size: 11.5, weight: "semibold", color: p.text }),
+                    ui.text(item.detail + (item.status === "ok" ? "" : "  ·  fix: " + item.fix), { size: 10, color: p.faint, mono: true, wrap: true }),
+                  ]),
+                ]),
+              )
+            : []),
+          ui.row({ key: "sa-brain-quickadd", align: "center", gap: 6, wrap: true, justify: "center" }, [
+            ui.text("Quick add:", { size: 11, color: p.faint }),
+            docs.some((d) => d.path === "README.md") ? quickAdd("sa-brain-add-readme", "README.md", "README.md") : null,
+            docs.some((d) => d.path === "AGENTS.md") ? quickAdd("sa-brain-add-agents", "AGENTS.md", "AGENTS.md") : null,
+            docs.some((d) => d.path.startsWith("docs/")) ? quickAdd("sa-brain-add-docs", "docs/", "docs") : null,
+          ]),
+        ],
+      ),
+      ui.col({ key: "sa-brain-stats", w: "full", gap: 8, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+        ui.text("BRAIN STATUS", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+        brain && brain.total > 0
+          ? statTiles
+          : ui.text(
+              brain
+                ? "No memories yet — upload a doc above or sync the workspace to get started."
+                : "Brain is off in this preset — switch to full or ultra.",
+              { size: 12, color: p.muted, wrap: true },
+            ),
+        spacesText ? ui.text("Spaces: " + spacesText, { size: 11, color: p.muted, wrap: true }) : null,
+        ui.text(
+          "Auto-recall " +
+            (data.config && data.config.memory && data.config.memory.relevanceGate ? "on" : "off") +
+            " · Auto-sync docs " +
+            (data.config && data.config.memory && data.config.memory.autoSync ? "on" : "off") +
+            (brainOn ? " · Brain on" : " · Brain OFF — toggle above to enable"),
+          { size: 11, color: brainOn ? p.muted : p.danger, wrap: true },
+        ),
+        gate && gate.total > 0
+          ? ui.text(
+              "Last recall: injected " + (gate.injected || 0) + " of " + (gate.total || 0) + " record(s)" +
+                (gate.gated ? " (relevance-gated)" : "") + (gate.at ? " · " + fmtAgo(gate.at) : ""),
+              { size: 11, color: p.muted, wrap: true },
+            )
+          : null,
+      ]),
+      graphSection,
+      ui.col({ key: "sa-brain-health", w: "full", gap: 7, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+        ui.text("HEALTH MATRIX — PLAN VS ACTUAL", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+        ...healthRows.map((row, index) =>
+          ui.row({ key: "sa-brain-health-" + index, w: "full", align: "center", gap: 8 }, [
+            ui.box({ w: 8, h: 8, radius: 4, shrink: true, fill: toneColor[row.tone] || p.faint }),
+            ui.col({ gap: 0, grow: 1, shrink: true }, [
+              ui.text(row.name, { size: 11.5, weight: "semibold", color: p.text }),
+              ui.text("plan: " + row.expected, { size: 10, color: p.faint, wrap: true }),
+            ]),
+            ui.text(row.actual, { size: 11, color: p.textSoft, tabular: true, wrap: true, align: "end" }),
+          ]),
         ),
       ]),
-    );
-    const callerRows = graphTreeRows(p, "in").slice(0, 24);
-    const calleeRows = graphTreeRows(p, "out").slice(0, 24);
-    child.push(
-      ui.col({ key: "sa-board-graph-callers", w: "full", gap: 5 }, [
-        ui.text("CALLERS (" + ((result.callers || []).length) + ")", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
-        ...(callerRows.length > 0 ? callerRows : [ui.text("none", { size: 11.5, color: p.faint })]),
+      ui.col({ key: "sa-brain-docs", w: "full", gap: 6 }, [
+        ui.text("WORKSPACE DOCS", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+        ...(docs.length > 0
+          ? [
+              ...docs.slice(0, 16).map((doc) =>
+                ui.row({ key: "sa-brain-doc-" + doc.path, w: "full", align: "center", gap: 8 }, [
+                  ui.text(doc.path, { size: 11.5, color: p.textSoft, mono: true, noWrap: true, truncate: true, shrink: true, grow: 1 }),
+                  ui.text(doc.size > 1024 ? Math.round(doc.size / 102.4) / 10 + " KB" : doc.size + " B", {
+                    size: 10,
+                    color: p.faint,
+                    tabular: true,
+                    noWrap: true,
+                    shrink: true,
+                  }),
+                  doc.ingested > 0
+                    ? ui.button({
+                        key: "sa-brain-doc-remove-" + doc.path,
+                        text: "Remove",
+                        variant: "ghost",
+                        size: "small",
+                        help: "Remove " + doc.ingested + " ingested record(s) from " + doc.path,
+                        onPress: () => brainForgetDocRpc(doc.path),
+                      })
+                    : ui.button({
+                        key: "sa-brain-doc-add-" + doc.path,
+                        text: "Add",
+                        variant: "neutral",
+                        size: "small",
+                        help: "Ingest " + doc.path + " into the brain",
+                        onPress: () => brainAddDocRpc(doc.path),
+                      }),
+                ]),
+              ),
+              ...(docs.length > 16
+                ? [ui.text("+" + (docs.length - 16) + " more — use Sync all local docs", { size: 10.5, color: p.faint })]
+                : []),
+            ]
+          : [ui.text("No markdown files found in this workspace (searches depth 3). Use Select a file… for anywhere on disk.", { size: 11.5, color: p.faint, wrap: true })]),
       ]),
-    );
-    child.push(
-      ui.col({ key: "sa-board-graph-callees", w: "full", gap: 5 }, [
-        ui.text("CALLEES (" + ((result.callees || []).length) + ")", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
-        ...(calleeRows.length > 0 ? calleeRows : [ui.text("none", { size: 11.5, color: p.faint })]),
+      ui.col({ key: "sa-brain-spaces", w: "full", gap: 6 }, [
+        ui.text("ROOMS (SPACES)", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+        ...(spaces.length > 0
+          ? spaces.map((sp) =>
+              ui.row({ key: "sa-brain-space-" + sp.space, w: "full", align: "center", gap: 8 }, [
+                ui.button({
+                  key: "sa-brain-space-btn-" + sp.space,
+                  text: sp.space,
+                  variant: brainSpaceFilter === sp.space ? "neutral" : "ghost",
+                  size: "small",
+                  help: brainSpaceFilter === sp.space ? "Clear the space filter" : "Filter recent records to the " + sp.space + " space",
+                  onPress: () => {
+                    brainSpaceFilter = brainSpaceFilter === sp.space ? "" : sp.space;
+                    changed.Fire();
+                  },
+                }),
+                ui.text(sp.total + " record(s)" + (sp.global > 0 ? " · " + sp.global + " global" : "") + " · " + fmtAgo(sp.latest), {
+                  size: 10.5,
+                  color: p.faint,
+                  tabular: true,
+                  noWrap: true,
+                  shrink: true,
+                }),
+              ]),
+            )
+          : [ui.text("No spaces yet — sync docs or save a record with the memory tool.", { size: 11.5, color: p.faint, wrap: true })]),
+        brainSpaceFilter
+          ? ui.text("Showing recent records from room \"" + brainSpaceFilter + "\" — click it again to clear.", { size: 10.5, color: p.primaryHi })
+          : null,
       ]),
-    );
-    const seenEvidence = new Set();
-    const evidenceRows = [];
-    for (const e of result.edges || []) {
-      const line =
-        "  " + labelOfId(e.from) + " -> " + labelOfId(e.to) + " " + baseOfPath(e.file) + ":" + e.line + " [" + e.confidence + "]";
-      if (seenEvidence.has(line)) continue;
-      seenEvidence.add(line);
-      evidenceRows.push(ui.text(line, { key: "sa-graph-panel-ev-" + evidenceRows.length, size: 11, color: p.textSoft, mono: true, wrap: true, w: "full" }));
-      if (evidenceRows.length >= 30) break;
-    }
-    if (evidenceRows.length > 0) {
-      child.push(
-        ui.col({ key: "sa-graph-panel-evidence", w: "full", gap: 5, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
-          ui.text("GRAPH EVIDENCE", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
-          ...evidenceRows,
-        ]),
-      );
-    }
-    return ui.col({ key: "sa-board-graph", w: "full", gap: 10 }, child);
-  }
-
-  function labelOfId(id) {
-    const s = String(id || "");
-    const i = s.lastIndexOf(":");
-    const name = i > 0 ? s.slice(i + 1) : s;
-    return name.split("/").pop() || s;
-  }
-
-  function shortPathOf(path) {
-    const parts = String(path || "").split("/").filter(Boolean);
-    return parts.length > 2 ? parts.slice(-2).join("/") : String(path || "");
+      ui.col({ key: "sa-brain-recent", w: "full", gap: 6 }, [
+        ui.text("RECENT RECORDS", { size: 10.5, weight: "semibold", color: p.muted, tracking: 0.9 }),
+        ...(recentShown.length > 0
+          ? recentShown.slice(0, 8).map((record) =>
+              ui.row({ key: "sa-brain-recent-" + record.id, w: "full", align: "center", gap: 8 }, [
+                ui.text(record.title, { size: 11.5, color: p.textSoft, noWrap: true, truncate: true, shrink: true, grow: 1 }),
+                ui.text(
+                  record.source + " · " + record.space + (record.scope === "global" ? " · global" : "") + " · " + fmtAgo(record.ts),
+                  { size: 10, color: p.faint, noWrap: true, shrink: true },
+                ),
+                ui.button({
+                  key: "sa-brain-recent-remove-" + record.id,
+                  text: "✕",
+                  variant: "ghost",
+                  size: "small",
+                  help: "Remove this record from the brain",
+                  onPress: () => brainForgetRpc(record.id),
+                }),
+              ]),
+            )
+          : [ui.text("No records yet — add a doc above or save with the memory tool (scope global shares across projects).", { size: 11.5, color: p.faint, wrap: true })]),
+      ]),
+    ]);
+    return ui.frame({ key: "sa-brain", w: "full", h: "full", gap: 11, focusReturn: "sa-act-brain" }, [header, body, dialogFooter(p)]);
   }
 
   function buildBoard(view, p) {
@@ -2865,6 +3091,29 @@ export default plugin.defineWindow((ctx) => {
         ])
       : null;
 
+    // Local brain (cross-session, on-disk only)
+    const brainOn = Boolean(data.features && data.features.brain);
+    const brainData = data.brain || null;
+    const brainSpaces =
+      brainData && brainData.spaces
+        ? Object.keys(brainData.spaces)
+            .slice(0, 6)
+            .map((s) => s + " " + brainData.spaces[s])
+            .join(" · ")
+        : "";
+    const brainSection = brainOn
+      ? ui.col({ key: "sa-board-brain", w: "full", gap: 6, pad: 12, radius: 12, fill: p.surface, border: p.hairline, borderWidth: 1 }, [
+          ui.text(
+            brainData
+              ? brainData.total + " record(s) · " + brainData.project + " project · " + brainData.global + " global · " + brainData.links + " link(s)"
+              : "Empty — sync local docs from Settings to ingest README/AGENTS/docs.",
+            { size: 12.5, weight: "semibold", color: p.text, tabular: true, wrap: true },
+          ),
+          brainSpaces ? ui.text("Spaces: " + brainSpaces, { size: 11, color: p.muted, wrap: true }) : null,
+          ui.text("Cross-session local recall with linked expansion — 100% on disk, no cloud or API key.", { size: 11, color: p.faint, wrap: true }),
+        ])
+      : null;
+
     // By layer
     const optimizer = agg.optimizer || {};
     const layerBars = [];
@@ -2945,6 +3194,8 @@ export default plugin.defineWindow((ctx) => {
       winTiles,
       sectionTitle(p, "BY LAYER", null),
       layerSection,
+      brainOn ? sectionTitle(p, "LOCAL BRAIN", ui.text("cross-session · on-disk only", { size: 10.5, color: p.faint })) : null,
+      brainSection,
       sectionTitle(p, "BY STRATEGY", null),
       reasonSection,
       sectionTitle(p, "LIVE ACTIVITY", ui.text("what Token Saver is doing right now", { size: 10.5, color: p.faint })),
@@ -3022,14 +3273,26 @@ export default plugin.defineWindow((ctx) => {
     },
   });
 
+
   ctx.AddDialog({
-    id: "graph",
-    title: "Graph Visualizer",
+    id: "brain",
+    title: "Local Brain",
     size: "medium",
     render: (view) => {
       const p = paletteFor(view);
-      const version = [view && view.dark === false ? "l" : "d", "graph-5", graphState.version, routed.key].join("|");
-      return view.Memo("softart-token-saver-graph", version, () => buildGraph(view, p));
+      const brainNow = status.data && status.data.brain ? status.data.brain : null;
+      const version = [
+        view && view.dark === false ? "l" : "d",
+        "brain-11",
+        mdHealth ? mdHealth.checkedAt || 0 : 0,
+        brainSelectedId,
+        brainExportUrl,
+        brainSpaceFilter,
+        status.version,
+        brainNow ? brainNow.total + ":" + brainNow.links : 0,
+        routed.key,
+      ].join("|");
+      return view.Memo("softart-token-saver-brain", version, () => buildBrain(view, p));
     },
   });
 
@@ -3050,31 +3313,6 @@ export default plugin.defineWindow((ctx) => {
     },
   });
 
-  ctx.AddPanel({
-    id: "graph",
-    title: "Graph Visualizer",
-    description: "Code graph — callers, callees and cited paths across the indexed workspace, plus interactive 3D export",
-    icon: "graph",
-    order: 41,
-    render: (view, props) => {
-      const p = paletteFor(view);
-      prepare(props.sessionId || "", props.directory || "", routed.server || undefined, false);
-      const version = [view && view.dark === false ? "l" : "d", "graph-panel-1", graphState.version, routed.key].join("|");
-      return view.Memo("softart-token-saver-graph-panel", version, () =>
-        ui.col({ key: "sa-graph-panel-root", w: "full", h: "full", gap: 12, pad: 14, scrollY: true }, [
-          ui.text("Graph Visualizer", { size: 17, weight: "bold", color: p.text }),
-          ui.text(
-            "Callers, callees and cited paths across the indexed workspace. Click any node to re-center; use Interactive 3D for orbit/zoom in your browser.",
-            { size: 11.5, color: p.muted, wrap: true },
-          ),
-          graphPanelSection(p),
-        ]),
-      );
-    },
-    onFocus: (props) => {
-      if (!graphState.result) fetchGraph(graphState.query, graphState.depth);
-    },
-  });
 
   function buildSettings(view, p) {
     const data = status.data;
@@ -3111,6 +3349,28 @@ export default plugin.defineWindow((ctx) => {
             { size: 11.5, color: p.muted, wrap: true },
           ),
           data.memoryRecords ? ui.text("Project memory: " + data.memoryRecords + " record(s) in this workspace.", { size: 11.5, color: p.muted }) : null,
+        ]),
+      );
+
+      rows.push(
+        ui.col({ key: "sa-set-brain", w: "full", gap: 6, mt: 6 }, [
+          ui.text("Local brain", { size: 12, weight: "semibold", color: p.text }),
+          ui.text(
+            "HeyBrain-style shared memory, fully local: project + global stores with spaces and links, recalled across sessions by relevance only." +
+              (data.brain
+                ? " Currently: " + data.brain.total + " record(s) (" + data.brain.global + " global) · " + data.brain.links + " link(s)."
+                : ""),
+            { size: 11.5, color: p.muted, wrap: true },
+          ),
+          ui.button({
+            key: "sa-set-brain-sync",
+            text: "Sync local docs into brain",
+            icon: "refresh",
+            variant: "ghost",
+            size: "small",
+            help: "Ingest README.md, AGENTS.md and docs/**/*.md from this workspace into the project brain (deduped by file + heading)",
+            onPress: () => syncBrainRpc(),
+          }),
         ]),
       );
 

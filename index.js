@@ -11,7 +11,8 @@
 
 import { exec, execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { brainGraphData, brainSpaces as computeBrainSpaces } from "./memory.js";
 import { createServer } from "node:http";
 import { homedir, platform } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -25,12 +26,20 @@ import {
   PRESET_NAMES,
   RPC_ID,
   TOOL_NAME,
+  createBrainHealth,
   createSessionStats,
   createOptimizerStats,
   estimateTokens,
   formatStats,
+  isMarkitdownDocument,
+  localPathFromFilePart,
+  markitdownExtension,
   pruneTranscript,
   recordDispatch,
+  noteBrainPick,
+  noteBrainRecall,
+  noteBrainSync,
+  noteOptimizerCheck,
   recordOptimization,
   resolveConfig,
   shouldSkipAgent,
@@ -46,11 +55,20 @@ import {
   rewriteCommand,
   slimDescriptionFor,
 } from "./optimize.js";
-import { graphHtml, graphQuery, loadIndex, navCacheFile, queryIndex } from "./nav.js";
+import { graphHtml, graphHtmlFromData, graphQuery, loadIndex, navCacheFile, queryIndex } from "./nav.js";
 import {
+  addBrainRecord,
   addMemory,
+  brainDigest,
+  brainStats,
   clearMemory,
+  ingestExternalDoc,
+  listWorkspaceDocs,
+  forgetBrainDoc,
+  forgetBrainRecord,
   forgetMemory,
+  linkBrainRecords,
+  loadBrainRecords,
   loadMemory,
   memoryDigest,
   memoryDigestRelevant,
@@ -59,6 +77,8 @@ import {
   memorySearchText,
   memoryStorePath,
   memorySummary,
+  syncLocalDoc,
+  syncLocalDocs,
 } from "./memory.js";
 
 const MAX_TRACKED_SESSIONS = 500;
@@ -413,14 +433,51 @@ function modelLabel(model) {
 }
 
 function readResultText(result) {
+  if (typeof result === "string") return { prop: "__self__", text: result };
   if (!result || typeof result !== "object") return null;
   if (typeof result.output === "string") return { prop: "output", text: result.output };
   if (typeof result.content === "string") return { prop: "content", text: result.content };
+  if (typeof result.text === "string") return { prop: "text", text: result.text };
+  const parts = Array.isArray(result.content)
+    ? result.content
+    : Array.isArray(result.parts)
+      ? result.parts
+      : Array.isArray(result)
+        ? result
+        : null;
+  if (parts) {
+    const textParts = parts.filter((part) => part && typeof part.text === "string");
+    if (textParts.length > 0) {
+      return { prop: "__parts__", text: textParts.map((part) => part.text).join(""), parts: textParts };
+    }
+  }
+  if (result.output && typeof result.output === "object") {
+    if (typeof result.output.text === "string") return { prop: "__targetText__", text: result.output.text, target: result.output };
+    if (typeof result.output.content === "string") return { prop: "__targetContent__", text: result.output.content, target: result.output };
+  }
   return null;
 }
 
-function replaceResultText(event, result, prop, text) {
+function replaceResultText(event, result, info, text) {
+  const prop = info?.prop;
   try {
+    if (prop === "__self__") {
+      event.result = text;
+      return event.result === text;
+    }
+    if (prop === "__parts__" && Array.isArray(info.parts) && info.parts.length > 0) {
+      info.parts[0].text = text;
+      for (let i = 1; i < info.parts.length; i++) info.parts[i].text = "";
+      return info.parts[0].text === text;
+    }
+    if (prop === "__targetText__" && info.target) {
+      info.target.text = text;
+      return info.target.text === text;
+    }
+    if (prop === "__targetContent__" && info.target) {
+      info.target.content = text;
+      return info.target.content === text;
+    }
     result[prop] = text;
     if (result[prop] === text) return true;
   } catch {
@@ -487,6 +544,8 @@ export default Plugin.define({
       }
       if (typeof savedState.autoPresetEnabled === "boolean") cfg.autoPreset.enabled = savedState.autoPresetEnabled;
       if (Number.isFinite(savedState.guardrailMonthlyUsd)) cfg.guardrailMonthlyUsd = Math.max(0, savedState.guardrailMonthlyUsd);
+      if (typeof savedState.brainEnabled === "boolean") cfg.memory.brain = savedState.brainEnabled;
+      if (typeof savedState.markitdownEnabled === "boolean" && cfg.markitdown) cfg.markitdown.enabled = savedState.markitdownEnabled;
       return cfg;
     };
 
@@ -595,6 +654,10 @@ export default Plugin.define({
     const readCache = new Map();
     // Cached resolved configs for per-session preset overrides.
     const sessionConfigs = new Map();
+    // Workspace roots already auto-synced into the brain this process run.
+    const brainAutoSyncedRoots = new Set();
+    // Live local-brain health counters for the popup health matrix.
+    const brainHealthLive = createBrainHealth();
     // Open a URL/file in the OS default browser (best effort, fire-and-forget).
     const openInBrowser = (target) => {
       const quoted = `"${String(target).replace(/"/g, "")}"`;
@@ -639,6 +702,217 @@ export default Plugin.define({
       recentEvents.push({ at: Date.now(), kind, title, detail: detail ?? "", savedTokens: Math.max(0, Math.round(savedTokens) || 0) });
       if (recentEvents.length > 60) recentEvents.splice(0, recentEvents.length - 60);
     };
+
+    // MarkItDown conversion via the local CLI (stdout Markdown), cached by
+    // path+mtime+size so repeated dispatches don't reconvert attachments.
+    const execFileText = (file, args, timeout) =>
+      new Promise((resolvePromise, rejectPromise) => {
+        execFile(file, args, { timeout, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
+          if (error) rejectPromise(error);
+          else resolvePromise(String(stdout || ""));
+        });
+      });
+    const markitdownCache = new Map();
+    const markitdownFailures = new Set();
+    const resolveDocPath = (raw) => {
+      const value = String(raw || "");
+      return /^[a-zA-Z]:[\\/]/.test(value) || value.startsWith("/") ? value : join(directory, value);
+    };
+    let markitdownCmd = null;
+    async function resolveMarkitdownCommand() {
+      if (markitdownCmd) return markitdownCmd;
+      const candidates = [
+        { file: "markitdown", prefix: [] },
+        { file: "python", prefix: ["-m", "markitdown"] },
+        { file: "py", prefix: ["-3.12", "-m", "markitdown"] },
+        { file: "py", prefix: ["-3.11", "-m", "markitdown"] },
+        { file: "py", prefix: ["-m", "markitdown"] },
+      ];
+      for (const candidate of candidates) {
+        for (const args of [["--version"], ["--help"]]) {
+          try {
+            await execFileText(candidate.file, [...candidate.prefix, ...args], 8000);
+            markitdownCmd = candidate;
+            return candidate;
+          } catch {}
+        }
+      }
+      return null;
+    }
+    async function probeMarkitdown() {
+      return Boolean(await resolveMarkitdownCommand());
+    }
+    let markitdownHealthCache = { at: 0, result: null };
+    async function findPythonForMarkitdown() {
+      const candidates = [
+        { file: "python", prefix: [] },
+        { file: "py", prefix: ["-3.12"] },
+        { file: "py", prefix: ["-3.11"] },
+        { file: "py", prefix: [] },
+      ];
+      for (const candidate of candidates) {
+        try {
+          const out = await execFileText(candidate.file, [...candidate.prefix, "--version"], 5000);
+          const m = /Python\s+(\d+)\.(\d+)/i.exec(out || "");
+          if (m) return { ...candidate, version: `${m[1]}.${m[2]}` };
+          return { ...candidate, version: "unknown" };
+        } catch {}
+      }
+      return null;
+    }
+    function tinyPdfBytes() {
+      const stream = "BT /F1 18 Tf 72 720 Td (MarkItDown OK) Tj ET\n";
+      const objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        `<< /Length ${stream.length} >>\nstream\n${stream}endstream`,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+      ];
+      let pdf = "%PDF-1.4\n";
+      const offsets = [];
+      objects.forEach((body, i) => {
+        offsets.push(pdf.length);
+        pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+      });
+      const xref = pdf.length;
+      pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+      for (const offset of offsets) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+      pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+      return Buffer.from(pdf, "utf8");
+    }
+    async function checkMarkitdownHealth(force = false) {
+      const now = Date.now();
+      if (!force && markitdownHealthCache.result && now - markitdownHealthCache.at < 60_000) {
+        return markitdownHealthCache.result;
+      }
+      const items = [];
+      const cmd = await resolveMarkitdownCommand().catch(() => null);
+      items.push({
+        key: "cli",
+        label: "MarkItDown CLI",
+        status: cmd ? "ok" : "missing",
+        detail: cmd ? `${cmd.file} ${cmd.prefix.join(" ")}markitdown`.trim() : "not found (markitdown / python -m markitdown)",
+        fix: 'py -3.12 -m pip install "markitdown[all]"',
+      });
+      const python = await findPythonForMarkitdown().catch(() => null);
+      const pyMajorMinor = python ? python.version.split(".").map((n) => parseInt(n, 10) || 0) : [0, 0];
+      const pythonOk = python && (pyMajorMinor[0] > 3 || (pyMajorMinor[0] === 3 && pyMajorMinor[1] >= 11));
+      items.push({
+        key: "python",
+        label: "Python ≥ 3.11",
+        status: python ? (pythonOk ? "ok" : "missing") : "missing",
+        detail: python ? `${python.file} ${python.prefix.join(" ")}→ Python ${python.version}`.trim() : "no python/py launcher found",
+        fix: "Install Python 3.11+ from https://www.python.org/downloads/ (tick “Add to PATH”)",
+      });
+      const pyPrefix = python ? [python.file, ...python.prefix] : ["py", "-3.12"];
+      const pipFix = (extra) => `${pyPrefix.join(" ")} -m pip install "${extra}"`;
+      // PDF sample conversion (actual end-to-end probe).
+      let pdfOk = false;
+      let pdfDetail = "not tested (CLI missing)";
+      if (cmd) {
+        const samplePath = join(pluginDataDir, "markitdown-health-sample.pdf");
+        try {
+          mkdirSync(pluginDataDir, { recursive: true });
+          writeFileSync(samplePath, tinyPdfBytes());
+          const out = await execFileText(cmd.file, [...cmd.prefix, samplePath], 60_000);
+          pdfOk = /MarkItDown OK/.test(out);
+          pdfDetail = pdfOk ? "sample PDF converted" : "conversion returned unexpected output";
+        } catch (error) {
+          pdfDetail = errorText(error).split("\n")[0].slice(0, 120);
+        } finally {
+          try {
+            unlinkSync(samplePath);
+          } catch {}
+        }
+      }
+      items.push({
+        key: "pdf",
+        label: "PDF support",
+        status: pdfOk ? "ok" : "missing",
+        detail: pdfDetail,
+        fix: pipFix("markitdown[pdf]"),
+      });
+      // Office converters import probe.
+      let officeOk = false;
+      let officeDetail = "not tested";
+      try {
+        await execFileText(pyPrefix[0], [...pyPrefix.slice(1), "-c", "import mammoth, pptx, openpyxl; print('ok')"], 30_000);
+        officeOk = true;
+        officeDetail = "mammoth / pptx / openpyxl importable";
+      } catch (error) {
+        officeDetail = errorText(error).split("\n")[0].slice(0, 120);
+      }
+      items.push({
+        key: "office",
+        label: "Office support (docx/pptx/xlsx)",
+        status: officeOk ? "ok" : "missing",
+        detail: officeDetail,
+        fix: pipFix("markitdown[docx,pptx,xlsx]"),
+      });
+      const result = { checkedAt: now, items, ok: items.every((i) => i.status === "ok") };
+      markitdownHealthCache = { at: now, result };
+      return result;
+    }
+    async function convertWithMarkitdown(absPath) {
+      let stat;
+      try {
+        stat = statSync(absPath);
+      } catch {
+        return null;
+      }
+      const key = `${absPath}|${Math.round(stat.mtimeMs)}|${stat.size}`;
+      if (markitdownCache.has(key)) return markitdownCache.get(key);
+      if (markitdownFailures.has(key)) return null;
+      try {
+        const cmd = await resolveMarkitdownCommand();
+        if (!cmd) {
+          markitdownFailures.add(key);
+          return null;
+        }
+        const stdout = await execFileText(cmd.file, [...cmd.prefix, absPath], 120_000);
+        if (!stdout.trim()) {
+          markitdownFailures.add(key);
+          return null;
+        }
+        const capped =
+          stdout.length > 250000 ? stdout.slice(0, 250000) + "\n\n[... truncated by SoftART MarkItDown cap ...]" : stdout;
+        if (markitdownCache.size >= 30) markitdownCache.delete(markitdownCache.keys().next().value);
+        markitdownCache.set(key, capped);
+        return capped;
+      } catch (error) {
+        markitdownFailures.add(key);
+        logger.warn("markitdown conversion failed", { path: absPath, error: errorText(error) });
+        return null;
+      }
+    }
+    async function convertAttachmentPart(part) {
+      let absPath = localPathFromFilePart(part);
+      let cleanupPath = null;
+      if (!absPath) {
+        const uri = part.uri ?? part.url ?? "";
+        const match = typeof uri === "string" ? /^data:([^;,]+);base64,(.*)$/s.exec(uri) : null;
+        if (!match) return null;
+        const ext = markitdownExtension(part.name ?? part.filename ?? "") || (match[1].includes("pdf") ? ".pdf" : ".bin");
+        const bytes = Buffer.from(match[2], "base64");
+        if (!bytes.length || bytes.length > 20 * 1024 * 1024) return null;
+        mkdirSync(join(pluginDataDir, "markitdown-uploads"), { recursive: true });
+        cleanupPath = join(pluginDataDir, "markitdown-uploads", `${randomUUID()}${ext}`);
+        writeFileSync(cleanupPath, bytes);
+        absPath = cleanupPath;
+      } else {
+        absPath = resolveDocPath(absPath);
+      }
+      try {
+        return await convertWithMarkitdown(absPath);
+      } finally {
+        if (cleanupPath) {
+          try {
+            unlinkSync(cleanupPath);
+          } catch {}
+        }
+      }
+    }
 
     const touchStats = (sessionID) => {
       const key = typeof sessionID === "string" && sessionID ? sessionID : "__unknown__";
@@ -760,6 +1034,11 @@ export default Plugin.define({
             aggregate.optimizer[kind] += opt[kind];
           }
         }
+        if (aggregate.optimizer.checked && opt.checked) {
+          for (const kind of Object.keys(aggregate.optimizer.checked)) {
+            aggregate.optimizer.checked[kind] += Number(opt.checked[kind]) || 0;
+          }
+        }
         recent.push({
           sessionID: id,
           dispatches: entry.dispatches,
@@ -780,6 +1059,57 @@ export default Plugin.define({
         memoryRecords = loadMemory(memoryFile(), directory).length;
       } catch {
         memoryRecords = 0;
+      }
+      let brain = null;
+      let brainRecent = [];
+      let brainRecordsList = [];
+      let brainDocs = [];
+      let brainSpacesList = [];
+      try {
+        if (config.memory?.brain) {
+          const allBrain = loadBrainRecords(pluginDataDir, directory);
+          brain = brainStats(allBrain);
+          brainSpacesList = computeBrainSpaces(allBrain);
+          brainRecordsList = [...allBrain]
+            .sort((a, b) => b.ts - a.ts)
+            .slice(0, 120)
+            .map((r) => ({
+              id: r.id,
+              title: r.title,
+              text: String(r.text || "").slice(0, 280),
+              kind: r.kind,
+              space: r.space || "workspace",
+              scope: r.scope || "project",
+              source: r.source || "memory",
+              ts: r.ts,
+              links: r.links || [],
+              files: r.files || [],
+            }));
+          brainRecent = [...allBrain]
+            .sort((a, b) => b.ts - a.ts)
+            .slice(0, 24)
+            .map((r) => ({
+              id: r.id,
+              title: r.title,
+              space: r.space || "workspace",
+              scope: r.scope || "project",
+              source: r.source || "memory",
+              ts: r.ts,
+            }));
+          const docCounts = new Map();
+          for (const record of allBrain) {
+            if (record.source === "doc" && record.files?.[0]) {
+              docCounts.set(record.files[0], (docCounts.get(record.files[0]) || 0) + 1);
+            }
+          }
+          brainDocs = listWorkspaceDocs(directory).map((doc) => ({ ...doc, ingested: docCounts.get(doc.path) || 0 }));
+        }
+      } catch {
+        brain = null;
+        brainRecent = [];
+        brainRecordsList = [];
+        brainDocs = [];
+        brainSpacesList = [];
       }
       return {
         enabled: Boolean(config.enabled),
@@ -802,6 +1132,8 @@ export default Plugin.define({
           relevanceGate: Boolean(config.enabled && config.memory.enabled && config.memory.injectDigest && config.memory.relevanceGate),
           nav: Boolean(config.enabled && config.nav.enabled),
           memory: Boolean(config.enabled && config.memory.enabled),
+          brain: Boolean(config.enabled && config.memory.enabled && config.memory.brain),
+          markitdown: Boolean(config.markitdown?.enabled),
         },
         autoPreset: {
           enabled: Boolean(config.autoPreset?.enabled),
@@ -822,6 +1154,13 @@ export default Plugin.define({
         config: { ...config },
         tokensSavedTotal: (summary?.tokensSaved ?? 0) + optimizerSaved + schema.savedTokens,
         memoryRecords,
+        brain,
+        brainRecent,
+        brainRecords: brainRecordsList,
+        brainDocs,
+        brainSpaces: brainSpacesList,
+        brainHealth: { ...brainHealthLive },
+        markitdown: { enabled: Boolean(config.markitdown?.enabled) },
         windows: usageWindows(),
         goQuota: refreshGoQuotaCache(),
         usageLimits: (() => {
@@ -907,7 +1246,7 @@ export default Plugin.define({
             continue;
           }
           seen.add(text);
-          if (text.includes("[SoftART project memory]")) {
+          if (text.includes("[SoftART project memory]") || text.includes("[SoftART local brain]")) {
             memory.push(part);
             continue;
           }
@@ -946,6 +1285,39 @@ export default Plugin.define({
       logger.info("auto-preset switched mode", { from, to: suggested, toolTokens });
     };
 
+    // Volatile injections (digest/hints) go at the END of the last user
+    // message, never into the system prompt: system + history stays a
+    // byte-stable cacheable prefix and only this turn's tail changes.
+    const lastUserMessage = (messages) => {
+      if (!Array.isArray(messages)) return null;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i] && messages[i].role === "user") return messages[i];
+      }
+      return null;
+    };
+    const contentCarries = (content, marker) => {
+      if (typeof content === "string") return content.includes(marker);
+      if (Array.isArray(content)) {
+        return content.some(
+          (part) => part && ((typeof part.text === "string" && part.text.includes(marker)) || contentCarries(part.content, marker)),
+        );
+      }
+      return false;
+    };
+    const appendVolatileToLastUser = (messages, text) => {
+      const message = lastUserMessage(messages);
+      if (!message) return false;
+      if (typeof message.content === "string") {
+        message.content = message.content + "\n\n" + text;
+        return true;
+      }
+      if (Array.isArray(message.content)) {
+        message.content = [...message.content, { type: "text", text }];
+        return true;
+      }
+      return false;
+    };
+
     const handleContext = async (event) => {
       try {
         if (!event || !Array.isArray(event.messages) || event.messages.length === 0) return;
@@ -956,6 +1328,29 @@ export default Plugin.define({
         }
 
         const cfg = configFor(event.sessionID);
+        // MarkItDown: convert document attachments to Markdown before the
+        // model (and pruning) sees them; cached per file so turns stay cheap.
+        if (cfg.markitdown?.enabled && Array.isArray(event.messages)) {
+          let convertedCount = 0;
+          for (const message of event.messages) {
+            if (!message || message.role !== "user" || !Array.isArray(message.content)) continue;
+            for (let i = 0; i < message.content.length; i++) {
+              const part = message.content[i];
+              if (!part || typeof part !== "object" || !isMarkitdownDocument(part)) continue;
+              const markdown = await convertAttachmentPart(part);
+              if (markdown) {
+                message.content[i] = {
+                  type: "text",
+                  text: `[SoftART MarkItDown] ${part.name ?? part.filename ?? "document"}\n\n${markdown}`,
+                };
+                convertedCount++;
+              }
+            }
+          }
+          if (convertedCount > 0) {
+            pushEvent("markitdown", `MarkItDown converted ${convertedCount} attachment(s)`, "", 0);
+          }
+        }
         let dispatchStats;
         if (cfg.enabled) {
           const result = pruneTranscript(event.messages, cfg);
@@ -985,6 +1380,42 @@ export default Plugin.define({
         const savedBefore = stats.tokensSaved ?? 0;
         recordDispatch(stats, dispatchStats, Date.now());
         maybeAutoPreset(stats, dispatchStats.rawTokens ?? 0);
+        // One-time nudge: the model often never discovers code_nav/memory on
+        // its own, leaving those layers idle while broad reads/greps pile up.
+        if (
+          cfg.enabled &&
+          !stats.nudgedTools &&
+          (stats.optimizer?.nav || 0) === 0 &&
+          (stats.optimizer?.memory || 0) === 0 &&
+          (dispatchStats.rawTokens ?? 0) > 8000 &&
+          Array.isArray(event.system)
+        ) {
+          stats.nudgedTools = true;
+          const nudgeText =
+            "[SoftART hint] Prefer code_nav (symbol/graph/path/refs) over broad file reads or greps when exploring code, and the memory tool for durable facts — both return budgeted, cited answers.";
+          if (!appendVolatileToLastUser(event.messages, nudgeText) && Array.isArray(event.system)) {
+            event.system = [...event.system, { type: "text", text: nudgeText }];
+          }
+        }
+        // Automatic brain upkeep: ingest workspace docs once per root per run.
+        if (cfg.enabled && cfg.memory.brain && cfg.memory.autoSync && directory && !brainAutoSyncedRoots.has(directory)) {
+          brainAutoSyncedRoots.add(directory);
+          try {
+            const synced = syncLocalDocs(pluginDataDir, directory);
+            noteBrainSync(brainHealthLive, { added: synced.added, updated: synced.updated, at: Date.now(), auto: true });
+            if (synced.added > 0 || synced.updated > 0) {
+              pushEvent(
+                "memory",
+                "Local brain auto-synced",
+                `${synced.added} added · ${synced.updated} updated · ${synced.files} doc(s)`,
+                0,
+              );
+              logger.info("local brain auto-synced", { ...synced });
+            }
+          } catch (error) {
+            logger.debug("local brain auto-sync skipped", { error: errorText(error) });
+          }
+        }
         const newPruned = (stats.prunedOutputs ?? 0) - prunedBefore;
         if (newPruned > 0) {
           const parts = Object.entries(dispatchStats.byReason || {})
@@ -999,15 +1430,18 @@ export default Plugin.define({
           );
         }
 
-        // Persistent project memory digest (titles only, appended once).
-        // With relevanceGate on, only records matching the latest user
-        // message are injected; no match means no digest tokens at all.
+        // Local brain digest (titles only, appended once): project + global
+        // stores, linked expansion. With relevanceGate on, only records
+        // matching the latest user message are injected; no match = no tokens.
         if (cfg.enabled && cfg.memory.enabled && cfg.memory.injectDigest && Array.isArray(event.system)) {
           try {
-            const records = loadMemory(memoryFile(), directory);
+            const brainOn = cfg.memory.brain === true;
+            const records = brainOn ? loadBrainRecords(pluginDataDir, directory) : loadMemory(memoryFile(), directory);
             const gated = cfg.memory.relevanceGate === true;
             const digest = gated
-              ? memoryDigestRelevant(records, lastUserText(event.messages), cfg.memory.maxDigestItems)
+              ? brainOn
+                ? brainDigest(records, lastUserText(event.messages), directory, cfg.memory.maxDigestItems)
+                : memoryDigestRelevant(records, lastUserText(event.messages), cfg.memory.maxDigestItems)
               : memoryDigest(records, cfg.memory.maxDigestItems);
             const injectedItems = digest ? digest.split("\n").filter((line) => line.startsWith("- ")).length : 0;
             stats.memoryGate = {
@@ -1018,6 +1452,7 @@ export default Plugin.define({
               gated,
             };
             if (gated) {
+              noteBrainRecall(brainHealthLive, { injected: injectedItems, total: records.length, at: Date.now(), gated: true });
               pushEvent(
                 "memory",
                 "Memory digest gated",
@@ -1025,8 +1460,19 @@ export default Plugin.define({
                 0,
               );
             }
-            if (digest && !event.system.some((part) => typeof part?.text === "string" && part.text.includes("[SoftART project memory]"))) {
-              event.system = [...event.system, { type: "text", text: digest }];
+            const lastUser = lastUserMessage(event.messages);
+            const alreadyInjected =
+              event.system.some(
+                (part) =>
+                  typeof part?.text === "string" &&
+                  (part.text.includes("[SoftART project memory]") || part.text.includes("[SoftART local brain]")),
+              ) ||
+              (lastUser &&
+                (contentCarries(lastUser.content, "[SoftART project memory]") || contentCarries(lastUser.content, "[SoftART local brain]")));
+            if (digest && !alreadyInjected) {
+              if (!appendVolatileToLastUser(event.messages, digest) && Array.isArray(event.system)) {
+                event.system = [...event.system, { type: "text", text: digest }];
+              }
             }
           } catch (error) {
             logger.debug("memory digest skipped", { error: errorText(error) });
@@ -1039,20 +1485,15 @@ export default Plugin.define({
         if (
           cfg.enabled &&
           cfg.preset !== "lite" &&
-          Array.isArray(event.system) &&
           dispatchStats.rawTokens > 60000 &&
-          !event.system.some((part) => typeof part?.text === "string" && part.text.includes("[SoftART context hint]"))
+          !event.system.some((part) => typeof part?.text === "string" && part.text.includes("[SoftART context hint]")) &&
+          !contentCarries(lastUserMessage(event.messages)?.content, "[SoftART context hint]")
         ) {
           const saved = stats.tokensSaved ?? 0;
-          event.system = [
-            ...event.system,
-            {
-              type: "text",
-              // Static text on purpose: live numbers here would change every
-              // dispatch and bust the prompt cache from the system prompt on.
-              text: `[SoftART context hint] This session's outbound context is large. Prefer code_nav (outline / symbol / refs) and targeted grep/read ranges over whole-file reads, and avoid repeating reads of unchanged files.`,
-            },
-          ];
+          const hintText = `[SoftART context hint] This session's outbound context is large. Prefer code_nav (outline / symbol / refs) and targeted grep/read ranges over whole-file reads, and avoid repeating reads of unchanged files.`;
+          if (!appendVolatileToLastUser(event.messages, hintText) && Array.isArray(event.system)) {
+            event.system = [...event.system, { type: "text", text: hintText }];
+          }
           logger.info("context hint injected", { sessionID: event.sessionID, rawTokens: dispatchStats.rawTokens, savedTokens: saved });
         }
 
@@ -1109,7 +1550,7 @@ export default Plugin.define({
       "Structural code navigation over workspace source files (outline, symbol search, references, call/import graph) — cheaper than reading whole files. Actions: outline [query = path filter], symbol [query = name substring or /regex/], refs [query = identifier], file [query = exact path], graph [query = symbol/file, depth 1-3: BFS neighborhood as annotated hops], path [query = \"A -> B\" or query=A + target=B: shortest connection], explain [query = symbol: callers/callees/blast radius], stats. Graph edges carry EXTRACTED/AMBIGUOUS confidence with file:line citations. refresh=true rebuilds the index.";
 
     const MEMORY_DESCRIPTION =
-      "Persistent project memory that survives across sessions. Progressive disclosure: action=index lists recent titles; action=search with query=... finds matches; action=get with id=... returns full text; action=add with title=... and text=... saves (optional kind, tags, files); action=forget with id=...; action=clear.";
+      "Persistent local brain that survives across sessions and projects (100% on-disk, no network). Progressive disclosure: action=index lists recent titles; action=search with query=... finds matches across project + global stores; action=get with id=... returns full text; action=add with title=... and text=... saves (optional kind, tags, files, space, links, scope=global to share across projects); action=sync ingests local README/AGENTS/docs into the brain; action=link with id + targetId connects two records so recall can expand through links; action=forget with id=...; action=clear clears the project store.";
 
     const makeTokenSaverTool = () => ({
       name: TOOL_NAME,
@@ -1123,7 +1564,7 @@ export default Plugin.define({
         },
         additionalProperties: false,
       },
-      options: { codemode: false, permission: TOOL_NAME },
+      options: { codemode: true, permission: TOOL_NAME },
       execute: async (input, toolContext) => {
         const action = typeof input?.action === "string" ? input.action : "stats";
         const sessionID = toolContext?.sessionID;
@@ -1165,7 +1606,7 @@ export default Plugin.define({
         required: ["action"],
         additionalProperties: false,
       },
-      options: { codemode: false, permission: "code_nav" },
+      options: { codemode: true, permission: "code_nav" },
       execute: async (input, toolContext) => {
         const cfg = configFor(toolContext?.sessionID);
         if (!cfg.enabled || !cfg.nav.enabled) {
@@ -1207,20 +1648,24 @@ export default Plugin.define({
       input: {
         type: "object",
         properties: {
-          action: { type: "string", enum: ["index", "search", "get", "add", "forget", "clear"] },
+          action: { type: "string", enum: ["index", "search", "get", "add", "forget", "clear", "sync", "link"] },
           query: { type: "string" },
           id: { type: "string" },
+          targetId: { type: "string" },
           title: { type: "string" },
           text: { type: "string" },
           kind: { type: "string", enum: ["decision", "pattern", "bug", "command", "fact", "note"] },
           tags: { type: "array", items: { type: "string" } },
           files: { type: "array", items: { type: "string" } },
+          space: { type: "string" },
+          links: { type: "array", items: { type: "string" } },
+          scope: { type: "string", enum: ["project", "global"] },
           limit: { type: "integer", minimum: 1, maximum: 100 },
         },
         required: ["action"],
         additionalProperties: false,
       },
-      options: { codemode: false, permission: "memory" },
+      options: { codemode: true, permission: "memory" },
       execute: async (input, toolContext) => {
         const cfg = configFor(toolContext?.sessionID);
         if (!cfg.enabled || !cfg.memory.enabled) {
@@ -1230,19 +1675,57 @@ export default Plugin.define({
         const file = memoryFile();
         try {
           const stats = touchStats(toolContext?.sessionID);
+          const brainOn = cfg.memory.brain === true;
           if (action === "add") {
-            const record = addMemory(file, directory, {
-              title: input.title,
-              text: input.text,
-              kind: input.kind,
-              tags: input.tags,
-              files: input.files,
-            });
+            const record = brainOn
+              ? addBrainRecord(pluginDataDir, directory, {
+                  title: input.title,
+                  text: input.text,
+                  kind: input.kind,
+                  tags: input.tags,
+                  files: input.files,
+                  space: input.space,
+                  links: input.links,
+                  scope: input.scope,
+                })
+              : addMemory(file, directory, {
+                  title: input.title,
+                  text: input.text,
+                  kind: input.kind,
+                  tags: input.tags,
+                  files: input.files,
+                });
             recordOptimization(stats, "memory");
             logger.info("memory added", { id: record.id, kind: record.kind, title: record.title });
             return { content: `Saved ${record.id} [${record.kind}] ${record.title}`, metadata: memorySummary(record) };
           }
-          const records = loadMemory(file, directory);
+          if (action === "sync") {
+            const result = brainOn
+              ? syncLocalDocs(pluginDataDir, directory)
+              : { added: 0, updated: 0, skipped: 0, files: 0, total: 0 };
+            recordOptimization(stats, "memory");
+            pushEvent(
+              "memory",
+              "Local brain synced",
+              `${result.added} added · ${result.updated} updated · ${result.files} doc(s)`,
+              0,
+            );
+            return {
+              content: `Local brain sync: ${result.added} added, ${result.updated} updated, ${result.skipped} skipped from ${result.files} doc(s); ${result.total} project record(s) total.`,
+              metadata: { ...result },
+            };
+          }
+          if (action === "link") {
+            const linked = brainOn ? linkBrainRecords(pluginDataDir, directory, input.id, input.targetId) : null;
+            recordOptimization(stats, "memory");
+            return {
+              content: linked
+                ? `Linked ${linked.a.id} <-> ${linked.b.id}.`
+                : `Could not link records (both ids must exist and differ).`,
+              metadata: { linked: Boolean(linked) },
+            };
+          }
+          const records = brainOn ? loadBrainRecords(pluginDataDir, directory) : loadMemory(file, directory);
           recordOptimization(stats, "memory");
           if (action === "search") {
             return { content: memorySearchText(records, input.query ?? "", input.limit ?? 8), metadata: { records: records.length } };
@@ -1251,7 +1734,7 @@ export default Plugin.define({
             return { content: memoryGetText(records, input.id), metadata: { records: records.length } };
           }
           if (action === "forget") {
-            const removed = forgetMemory(file, directory, input.id);
+            const removed = brainOn ? forgetBrainRecord(pluginDataDir, directory, input.id) : forgetMemory(file, directory, input.id);
             return {
               content: removed ? `Forgot ${removed.id} [${removed.kind}] ${removed.title}` : `No memory record with id "${String(input.id ?? "")}".`,
               metadata: { removed: Boolean(removed), id: removed?.id ?? null },
@@ -1259,10 +1742,10 @@ export default Plugin.define({
           }
           if (action === "clear") {
             const count = clearMemory(file, directory);
-            return { content: `Cleared ${count} memory record(s).`, metadata: { cleared: count } };
+            return { content: `Cleared ${count} project memory record(s) (global brain untouched).`, metadata: { cleared: count } };
           }
           if (action !== "index") {
-            return { content: `Unknown memory action "${action}". Use index, search, get, add, forget, or clear.`, metadata: { records: records.length } };
+            return { content: `Unknown memory action "${action}". Use index, search, get, add, forget, clear, sync, or link.`, metadata: { records: records.length } };
           }
           return { content: memoryIndexText(records, input.limit ?? 20), metadata: { records: records.length } };
         } catch (error) {
@@ -1305,6 +1788,7 @@ export default Plugin.define({
       if (typeof input.filePath !== "string" || typeof input.oldString !== "string") return;
       const range = input.oldString.trim().match(LINE_RANGE_RE);
       if (!range) return;
+      noteOptimizerCheck(touchStats(event.sessionID), "editRange");
       const filePath = isAbsolute(input.filePath) ? resolve(input.filePath) : resolve(directory, input.filePath);
       let content;
       try {
@@ -1343,6 +1827,7 @@ export default Plugin.define({
             if (!(cfg.shellFilter.enabled && cfg.shellFilter.rewriteCommands)) return;
             const input = event.input;
             if (!input || typeof input !== "object" || typeof input.command !== "string") return;
+            noteOptimizerCheck(touchStats(event.sessionID), "shellRewrite");
             const rewritten = rewriteCommand(input.command, process.platform);
             if (rewritten && rewritten.rule && typeof rewritten.command === "string" && rewritten.command !== input.command) {
               const before = input.command;
@@ -1377,6 +1862,7 @@ export default Plugin.define({
     const handleAfter = async (event) => {
       try {
         if (!event || event.status !== "completed") return;
+        const tool = String(event.tool || "").split(".").pop().toLowerCase();
         const cfg = configFor(event.sessionID);
         if (!cfg.enabled) return;
         if (await skippedForSession(event.sessionID)) return;
@@ -1384,11 +1870,25 @@ export default Plugin.define({
         const textInfo = readResultText(result);
         if (!textInfo) return;
 
-        if (event.tool === "read") {
+        if (tool === "read") {
+          if (cfg.markitdown?.enabled) {
+            const inputPath = event.input?.filePath ?? event.input?.path ?? event.input?.filename;
+            if (typeof inputPath === "string" && isMarkitdownDocument(inputPath)) {
+              const markdown = await convertWithMarkitdown(resolveDocPath(inputPath));
+              if (markdown && replaceResultText(event, result, textInfo, markdown)) {
+                const savedTokens = Math.max(0, estimateTokens(textInfo.text) - estimateTokens(markdown));
+                recordOptimization(touchStats(event.sessionID), "genericCompact", savedTokens);
+                pushEvent("markitdown", "MarkItDown converted read", inputPath, savedTokens);
+                return;
+              }
+            }
+          }
           if (!(cfg.slim.enabled && cfg.slim.compactReads)) return;
+          noteOptimizerCheck(touchStats(event.sessionID), "readCompact");
           // Diff re-reads: a repeat read of the same path+range becomes an
           // unchanged placeholder or a compact +/- diff vs the previous read.
           if (cfg.slim.diffReads) {
+            noteOptimizerCheck(touchStats(event.sessionID), "diffRead");
             const parsed = parseReadOutput(textInfo.text);
             if (parsed) {
               const cacheKey = `${event.sessionID ?? ""}|${parsed.path}|${parsed.start}-${parsed.end}`;
@@ -1398,7 +1898,7 @@ export default Plugin.define({
               if (previous) {
                 const diffed = buildDiffReadResult(previous, textInfo.text);
                 if (diffed && diffed.changed) {
-                  if (!replaceResultText(event, result, textInfo.prop, diffed.text)) return;
+                  if (!replaceResultText(event, result, textInfo, diffed.text)) return;
                   const savedTokens = Math.max(0, estimateTokens(textInfo.text) - estimateTokens(diffed.text));
                   recordOptimization(touchStats(event.sessionID), "diffRead", savedTokens);
                   pushEvent(
@@ -1420,8 +1920,21 @@ export default Plugin.define({
             }
           }
           const compacted = compactReadOutput(textInfo.text, directory);
-          if (!compacted.changed) return;
-          if (!replaceResultText(event, result, textInfo.prop, compacted.text)) return;
+          if (!compacted.changed) {
+            // Unknown read format (no relativizable header): still give the
+            // output generic compaction so long reads get capped/deduped.
+            if (cfg.slim.genericCompact) {
+              noteOptimizerCheck(touchStats(event.sessionID), "genericCompact");
+              const generic = compactGenericOutput(textInfo.text, { maxLines: cfg.shellFilter.maxLines });
+              if (generic.changed && replaceResultText(event, result, textInfo, generic.text)) {
+                const savedTokens = Math.max(0, estimateTokens(textInfo.text) - estimateTokens(generic.text));
+                recordOptimization(touchStats(event.sessionID), "genericCompact", savedTokens);
+                if (savedTokens >= 100) pushEvent("generic", "Generic output compacted", "read", savedTokens);
+              }
+            }
+            return;
+          }
+          if (!replaceResultText(event, result, textInfo, compacted.text)) return;
           const savedTokens = estimateTokens(compacted.text) === 0 ? 0 : Math.max(0, estimateTokens(textInfo.text) - estimateTokens(compacted.text));
           recordOptimization(touchStats(event.sessionID), "readCompact", savedTokens);
           logger.debug("compacted read output", {
@@ -1432,22 +1945,24 @@ export default Plugin.define({
           return;
         }
 
-        if (event.tool === "edit") {
+        if (tool === "edit") {
           if (!(cfg.slim.enabled && cfg.slim.compactEdits)) return;
+          noteOptimizerCheck(touchStats(event.sessionID), "editCompact");
           const compacted = compactEditOutput(textInfo.text);
           if (!compacted.changed) return;
-          if (!replaceResultText(event, result, textInfo.prop, compacted.text)) return;
+          if (!replaceResultText(event, result, textInfo, compacted.text)) return;
           recordOptimization(touchStats(event.sessionID), "editCompact", Math.max(0, estimateTokens(textInfo.text) - estimateTokens(compacted.text)));
           return;
         }
 
-        if (event.tool !== "shell" && event.tool !== "bash") {
+        if (tool !== "shell" && tool !== "bash") {
           // Generic compaction for every other tool's text output: minified
           // JSON, collapsed duplicate lines, capped long outputs. Protected
           // tools (question, todo, skill, our own) are never touched.
           if (cfg.slim.enabled && cfg.slim.genericCompact && !ALWAYS_PROTECTED_TOOLS.includes(event.tool)) {
-            const compacted = compactGenericOutput(textInfo.text);
-            if (compacted.changed && replaceResultText(event, result, textInfo.prop, compacted.text)) {
+            noteOptimizerCheck(touchStats(event.sessionID), "genericCompact");
+            const compacted = compactGenericOutput(textInfo.text, { maxLines: cfg.shellFilter.maxLines });
+            if (compacted.changed && replaceResultText(event, result, textInfo, compacted.text)) {
               const savedTokens = Math.max(0, estimateTokens(textInfo.text) - estimateTokens(compacted.text));
               recordOptimization(touchStats(event.sessionID), "genericCompact", savedTokens);
               if (savedTokens >= 100) pushEvent("generic", "Generic output compacted", String(event.tool).slice(0, 60), savedTokens);
@@ -1458,6 +1973,7 @@ export default Plugin.define({
 
         // shell / bash
         if (!(cfg.shellFilter.enabled && cfg.shellFilter.compactOutput)) return;
+        noteOptimizerCheck(touchStats(event.sessionID), "shellCompact");
         const input = event.input;
         const command = input && typeof input === "object" && typeof input.command === "string" ? input.command : "";
         const compacted = compactShellOutput(command, textInfo.text, {
@@ -1466,7 +1982,7 @@ export default Plugin.define({
           failureOnly: cfg.shellFilter.failureOnly === true,
         });
         if (!compacted.changed) return;
-        if (!replaceResultText(event, result, textInfo.prop, compacted.text)) return;
+        if (!replaceResultText(event, result, textInfo, compacted.text)) return;
         const savedTokens = Math.max(0, estimateTokens(textInfo.text) - estimateTokens(compacted.text));
         recordOptimization(touchStats(event.sessionID), "shellCompact", savedTokens);
         if (compacted.family === "failure-only") {
@@ -1608,6 +2124,212 @@ export default Plugin.define({
               preset: { type: "string" },
             },
             required: ["ok", "enabled", "preset"],
+            additionalProperties: true,
+          },
+        },
+        brainAddDoc: {
+          input: {
+            type: "object",
+            properties: {
+              directory: { type: "string" },
+              path: { type: "string" },
+            },
+            required: ["path"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              added: { type: "integer" },
+              updated: { type: "integer" },
+              files: { type: "integer" },
+            },
+            required: ["ok", "added", "updated", "files"],
+            additionalProperties: true,
+          },
+        },
+        brainPickLaunch: {
+          input: {
+            type: "object",
+            properties: {},
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              started: { type: "boolean" },
+              error: { type: "string" },
+            },
+            required: ["ok"],
+            additionalProperties: true,
+          },
+        },
+        brainPickResult: {
+          input: {
+            type: "object",
+            properties: {},
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              done: { type: "boolean" },
+              path: { type: "string" },
+              cancelled: { type: "boolean" },
+            },
+            required: ["ok", "done"],
+            additionalProperties: true,
+          },
+        },
+        brainGraphExport: {
+          input: {
+            type: "object",
+            properties: { directory: { type: "string" } },
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              url: { type: "string" },
+              path: { type: "string" },
+            },
+            required: ["ok", "path"],
+            additionalProperties: true,
+          },
+        },
+        brainAddExternal: {
+          input: {
+            type: "object",
+            properties: {
+              directory: { type: "string" },
+              path: { type: "string" },
+            },
+            required: ["path"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              added: { type: "integer" },
+              updated: { type: "integer" },
+              files: { type: "integer" },
+            },
+            required: ["ok", "added", "updated", "files"],
+            additionalProperties: true,
+          },
+        },
+        brainForget: {
+          input: {
+            type: "object",
+            properties: {
+              directory: { type: "string" },
+              id: { type: "string" },
+            },
+            required: ["id"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              removed: { type: "boolean" },
+            },
+            required: ["ok", "removed"],
+            additionalProperties: true,
+          },
+        },
+        brainForgetDoc: {
+          input: {
+            type: "object",
+            properties: {
+              directory: { type: "string" },
+              path: { type: "string" },
+            },
+            required: ["path"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              removed: { type: "integer" },
+            },
+            required: ["ok", "removed"],
+            additionalProperties: true,
+          },
+        },
+        setBrainEnabled: {
+          input: {
+            type: "object",
+            properties: { enabled: { type: "boolean" } },
+            required: ["enabled"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              enabled: { type: "boolean" },
+            },
+            required: ["ok", "enabled"],
+            additionalProperties: true,
+          },
+        },
+        setMarkitdownEnabled: {
+          input: {
+            type: "object",
+            properties: { enabled: { type: "boolean" } },
+            required: ["enabled"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              enabled: { type: "boolean" },
+              available: { type: "boolean" },
+              error: { type: "string" },
+            },
+            required: ["ok", "enabled"],
+            additionalProperties: true,
+          },
+        },
+        markitdownHealth: {
+          input: {
+            type: "object",
+            properties: {},
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              health: { type: "object" },
+            },
+            required: ["ok"],
+            additionalProperties: true,
+          },
+        },
+        brainSync: {
+          input: {
+            type: "object",
+            properties: { directory: { type: "string" } },
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              ok: { type: "boolean" },
+              added: { type: "integer" },
+              updated: { type: "integer" },
+              files: { type: "integer" },
+            },
+            required: ["ok", "added", "updated", "files"],
             additionalProperties: true,
           },
         },
@@ -1775,9 +2497,193 @@ export default Plugin.define({
           logger.info("spend guardrail updated", { usd });
           return { ok: true, guardrailMonthlyUsd: usd };
         },
+        brainAddDoc: async (input) => {
+          const root = typeof input?.directory === "string" && input.directory ? input.directory : directory;
+          const result = syncLocalDoc(pluginDataDir, root, typeof input?.path === "string" ? input.path : "");
+          if (result.ok) noteBrainSync(brainHealthLive, { added: result.added, updated: result.updated, at: Date.now(), auto: false });
+          if (result.ok) {
+            pushEvent(
+              "memory",
+              "Brain doc ingested",
+              `${result.path}: ${result.added} added · ${result.updated} updated`,
+              0,
+            );
+            logger.info("local brain doc ingested", { path: result.path, added: result.added, updated: result.updated });
+          }
+          return { ok: Boolean(result.ok), ...result, brain: brainStats(loadBrainRecords(pluginDataDir, root)) };
+        },
+        brainPickLaunch: async () => {
+          if (platform() !== "win32") return { ok: false, started: false, error: "file picker is only supported on Windows" };
+          try {
+            mkdirSync(pluginDataDir, { recursive: true });
+            const resultFile = join(pluginDataDir, "brain-pick-result.txt");
+            const scriptFile = join(pluginDataDir, "brain-pick.ps1");
+            const script = [
+              "Add-Type -AssemblyName System.Windows.Forms",
+              "$f = New-Object System.Windows.Forms.OpenFileDialog",
+              "$f.Filter = 'Markdown files (*.md)|*.md|Text files (*.txt)|*.txt|All files (*.*)|*.*'",
+              "$f.Multiselect = $false",
+              "$f.Title = 'Select a document for the local brain'",
+              "$out = ''",
+              "if ($f.ShowDialog() -eq 'OK') { $out = $f.FileName }",
+              `Set-Content -LiteralPath '${resultFile.replace(/'/g, "''")}' -Value $out -Encoding UTF8`,
+            ].join("\r\n");
+            writeFileSync(scriptFile, script, "utf8");
+            try {
+              unlinkSync(resultFile);
+            } catch {}
+            const child = execFile(
+              "powershell.exe",
+              ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", scriptFile],
+              { windowsHide: false, detached: true, stdio: "ignore" },
+              () => {},
+            );
+            child.unref();
+            return { ok: true, started: true };
+          } catch (error) {
+            noteBrainPick(brainHealthLive, "launch-failed", Date.now());
+            logger.warn("brain picker launch failed", { error: errorText(error) });
+            return { ok: false, started: false, error: errorText(error) };
+          }
+        },
+        brainPickResult: async () => {
+          const resultFile = join(pluginDataDir, "brain-pick-result.txt");
+          if (!existsSync(resultFile)) return { ok: true, done: false, path: "", cancelled: false };
+          let picked = "";
+          try {
+            picked = readFileSync(resultFile, "utf8").trim();
+          } catch {}
+          try {
+            unlinkSync(resultFile);
+          } catch {}
+          noteBrainPick(brainHealthLive, picked ? "picked" : "cancelled", Date.now());
+          return { ok: true, done: true, path: picked, cancelled: !picked };
+        },
+        brainGraphExport: async (input) => {
+          let root = typeof input?.directory === "string" && input.directory ? input.directory : directory;
+          let records = loadBrainRecords(pluginDataDir, root);
+          // The GUI's routed directory can differ from the session root the
+          // status uses; fall back to the session root when it has the records.
+          if (!records.length && root !== directory) {
+            const fallback = loadBrainRecords(pluginDataDir, directory);
+            if (fallback.length > 0) {
+              records = fallback;
+              root = directory;
+            }
+          }
+          if (!records.length) {
+            return {
+              ok: false,
+              path: "",
+              error: "Local brain is empty for this workspace — sync docs first (Brain popup → Sync all local docs), then retry.",
+            };
+          }
+          graphHtmlCurrent = graphHtmlFromData(brainGraphData(records));
+          const url = await ensureGraphServer();
+          if (url) {
+            pushEvent("memory", "Memory graph 3D served", url, 0);
+            logger.info("memory graph 3D served in memory", { url });
+            return { ok: true, url, path: url };
+          }
+          const outPath = join(dirname(navFile()), "softart-graph-3d.html");
+          mkdirSync(dirname(outPath), { recursive: true });
+          writeFileSync(outPath, graphHtmlCurrent, "utf8");
+          return { ok: true, path: outPath };
+        },
+        brainAddExternal: async (input) => {
+          const root = typeof input?.directory === "string" && input.directory ? input.directory : directory;
+          const result = ingestExternalDoc(pluginDataDir, root, typeof input?.path === "string" ? input.path : "");
+          if (result.ok) noteBrainSync(brainHealthLive, { added: result.added, updated: result.updated, at: Date.now(), auto: false });
+          if (result.ok) {
+            pushEvent("memory", "Brain file uploaded", `${result.path}: ${result.added} added · ${result.updated} updated`, 0);
+            logger.info("local brain external doc ingested", { path: result.path, added: result.added });
+          }
+          return { ok: Boolean(result.ok), ...result, brain: brainStats(loadBrainRecords(pluginDataDir, root)) };
+        },
+        brainForget: async (input) => {
+          const root = typeof input?.directory === "string" && input.directory ? input.directory : directory;
+          const removedRecord = forgetBrainRecord(pluginDataDir, root, typeof input?.id === "string" ? input.id : "");
+          if (removedRecord) {
+            pushEvent("memory", "Brain record removed", removedRecord.title, 0);
+            logger.info("brain record removed", { id: removedRecord.id });
+          }
+          return { ok: true, removed: Boolean(removedRecord), brain: brainStats(loadBrainRecords(pluginDataDir, root)) };
+        },
+        brainForgetDoc: async (input) => {
+          const root = typeof input?.directory === "string" && input.directory ? input.directory : directory;
+          const result = forgetBrainDoc(pluginDataDir, root, typeof input?.path === "string" ? input.path : "");
+          if (result.removed > 0) {
+            pushEvent("memory", "Brain doc removed", `${result.path}: ${result.removed} record(s)`, 0);
+            logger.info("brain doc records removed", { path: result.path, removed: result.removed });
+          }
+          return { ok: true, ...result, brain: brainStats(loadBrainRecords(pluginDataDir, root)) };
+        },
+        setBrainEnabled: async (input) => {
+          const enabled = input?.enabled === true;
+          config.memory.brain = enabled;
+          savedState.brainEnabled = enabled;
+          saveState({ brainEnabled: enabled });
+          sessionConfigs.clear();
+          brainAutoSyncedRoots.clear();
+          pushEvent("memory", enabled ? "Local brain enabled" : "Local brain disabled", "", 0);
+          logger.info("local brain toggled", { enabled });
+          return { ok: true, enabled };
+        },
+        setMarkitdownEnabled: async (input) => {
+          const enabled = input?.enabled === true;
+          if (enabled) {
+            const health = await checkMarkitdownHealth(true);
+            // CLI/Python/PDF block enabling; Office extras are advisory only.
+            const blocking = health.items.filter((item) => item.status !== "ok" && item.key !== "office");
+            if (blocking.length > 0) {
+              return {
+                ok: false,
+                enabled: false,
+                available: blocking.every((item) => item.key !== "cli"),
+                error: `Missing: ${blocking.map((item) => item.label).join(", ")}. Run: ${blocking[0].fix}`,
+                health,
+              };
+            }
+          }
+          config.markitdown.enabled = enabled;
+          savedState.markitdownEnabled = enabled;
+          saveState({ markitdownEnabled: enabled });
+          sessionConfigs.clear();
+          pushEvent("markitdown", enabled ? "MarkItDown enabled" : "MarkItDown disabled", "", 0);
+          logger.info("markitdown toggled", { enabled });
+          return { ok: true, enabled, available: true, health: await checkMarkitdownHealth(false) };
+        },
+        markitdownHealth: async () => {
+          const health = await checkMarkitdownHealth(true);
+          return { ok: true, health };
+        },
+        brainSync: async (input) => {
+          let root = typeof input?.directory === "string" && input.directory ? input.directory : directory;
+          if (root !== directory && listWorkspaceDocs(root).length === 0 && listWorkspaceDocs(directory).length > 0) {
+            root = directory;
+          }
+          const result = syncLocalDocs(pluginDataDir, root);
+          noteBrainSync(brainHealthLive, { added: result.added, updated: result.updated, at: Date.now(), auto: false });
+          pushEvent(
+            "memory",
+            "Local brain synced",
+            `${result.added} added · ${result.updated} updated · ${result.files} doc(s)`,
+            0,
+          );
+          logger.info("local brain synced", { ...result });
+          return { ok: true, ...result, brain: brainStats(loadBrainRecords(pluginDataDir, root)) };
+        },
         graphExport: async (input) => {
           const root = typeof input?.directory === "string" && input.directory ? input.directory : directory;
           const loaded = loadIndex(root, { cacheFile: navFile() });
+          const probe = graphQuery(loaded.index, { action: "graph", query: input?.query ?? "", depth: input?.depth ?? 2 });
+          if (!probe.nodes || probe.nodes.length === 0) {
+            return {
+              ok: false,
+              path: "",
+              error: "No indexed symbols under this workspace root — open the Graph panel and let the index build, then retry.",
+            };
+          }
           graphHtmlCurrent = graphHtml(loaded.index, { query: input?.query ?? "", depth: input?.depth ?? 2 });
           const url = await ensureGraphServer();
           if (url) {

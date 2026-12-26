@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildIndex, extractSymbols, graphHtml, graphQuery, loadIndex, navCacheFile, queryIndex } from "../nav.js";
+import { buildIndex, extractSymbols, graphHtml, graphHtmlFromData, graphQuery, loadIndex, navCacheFile, queryIndex } from "../nav.js";
 
 function makeProject() {
   const root = mkdtempSync(join(tmpdir(), "softart-nav-"));
@@ -194,6 +194,9 @@ test("buildIndex extracts call/import edges with confidence, and graph/path/expl
     assert.match(html, /Three\.js Authors|three@0\.147\.0/);
     assert.match(html, /src\/auth\.ts:login/);
     assert.doesNotMatch(html, /__GRAPH_DATA__|__THREE_INLINE__/);
+    const emptyHtml = graphHtmlFromData({ centerId: null, nodes: [], edges: [] });
+    assert.match(emptyHtml, /id="empty"/);
+    assert.match(emptyHtml, /No nodes to show yet/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -703,6 +703,11 @@ export function graphHtml(index, request = {}) {
     nodes: nodes.map((n) => ({ id: n.id, label: n.label, path: n.path, line: n.line, kind: n.kind, degree: n.degree })),
     edges,
   };
+  return graphHtmlFromData(data);
+}
+
+/** Render the interactive 3D page from pre-shaped { centerId, nodes, edges } data. */
+export function graphHtmlFromData(data) {
   let threeJs;
   try {
     const code = readFileSync(new URL("./vendor/three.min.js", import.meta.url), "utf8");
@@ -735,6 +740,8 @@ const GRAPH_HTML_TEMPLATE = `<!DOCTYPE html>
   #panel li { margin: 2px 0; cursor: pointer; }
   #panel li:hover { color: #a78bfa; }
   #tip { position: fixed; z-index: 20; pointer-events: none; background: rgba(17,16,28,.95); border: 1px solid #2d2d3a; border-radius: 8px; padding: 6px 9px; font-size: 12px; display: none; }
+  #empty { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; z-index: 5; pointer-events: none; }
+  #empty div { background: rgba(17,16,28,.92); border: 1px solid #2d2d3a; border-radius: 12px; padding: 16px 20px; font-size: 14px; text-align: center; max-width: 420px; line-height: 1.6; }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 5px; margin-right: 5px; }
   @media (max-width: 760px) {
     #hud { max-width: calc(100% - 24px); box-sizing: border-box; }
@@ -753,7 +760,13 @@ __THREE_INLINE__
   <input id="search" type="text" placeholder="Search node name… (Enter to fly)" />
   <button id="reset" type="button">Reset view</button>
   <button id="labels" type="button">Toggle labels</button>
+  <button type="button" data-edgefilter="all">All edges</button>
+  <button type="button" data-edgefilter="links">Links only</button>
+  <button type="button" data-edgefilter="related">Related only</button>
+  <button type="button" data-edgefilter="hubs">Spaces only</button>
+  <div id="legend" style="margin-top:8px"></div>
 </div>
+<div id="empty"><div>No nodes to show yet.<br>For the code graph: rebuild the index from the Graph panel.<br>For the memory graph: sync docs into the local brain first.</div></div>
 <div id="tip"></div>
 <script>
 (function () {
@@ -763,8 +776,9 @@ var nodes = DATA.nodes;
 var edges = DATA.edges;
 var byId = {};
 nodes.forEach(function (n, i) { byId[n.id] = i; });
+if (!nodes.length) { document.getElementById("empty").style.display = "flex"; }
 
-var KIND_COLORS = { "function": 0x7dd3fc, "method": 0xa78bfa, "class": 0xf472b6, "type": 0xfacc15, "file": 0x34d399 };
+var KIND_COLORS = { "function": 0x7dd3fc, "method": 0xa78bfa, "class": 0xf472b6, "type": 0xfacc15, "file": 0x34d399, "space": 0xfbbf24, "memory": 0x93c5fd, "fact": 0x86efac, "decision": 0xfca5a5, "bug": 0xfb7185, "pattern": 0xc4b5fd, "command": 0x67e8f9 };
 function colorFor(kind) { return KIND_COLORS[kind] || 0xe5e7eb; }
 
 var container = document.getElementById("app");
@@ -796,30 +810,51 @@ var light = new THREE.PointLight(0xffffff, 0.9, 0, 0);
 light.position.set(60, 80, 60);
 scene.add(light);
 
-// init positions on a sphere
+// init positions clustered by space / top-level folder so communities separate
 var pos = [];
+var clusterCenters = {};
+function clusterCenter(key) {
+  if (!clusterCenters[key]) {
+    var idx = Object.keys(clusterCenters).length;
+    var phi = Math.acos(1 - 2 * (idx + 0.5) / 12);
+    var theta = Math.sqrt(12 * Math.PI) * phi;
+    clusterCenters[key] = new THREE.Vector3(30 * Math.sin(phi) * Math.cos(theta), 30 * Math.sin(phi) * Math.sin(theta), 30 * Math.cos(phi));
+  }
+  return clusterCenters[key];
+}
 nodes.forEach(function (n, i) {
-  var phi = Math.acos(1 - 2 * (i + 0.5) / Math.max(1, nodes.length));
-  var theta = Math.sqrt(nodes.length * Math.PI) * phi;
-  var r = 34 + (n.degree % 7) * 2;
-  pos.push(new THREE.Vector3(r * Math.sin(phi) * Math.cos(theta), r * Math.sin(phi) * Math.sin(theta), r * Math.cos(phi)));
+  var key = n.space || (n.path || "").split("/")[0] || "root";
+  var c = clusterCenter(key);
+  var a = i * 2.399963;
+  var rr = 5 + (i % 9);
+  pos.push(new THREE.Vector3(c.x + rr * Math.cos(a), c.y + (rr % 5) - 2, c.z + rr * Math.sin(a)));
 });
 var vel = nodes.map(function () { return new THREE.Vector3(); });
 
-// edges (vertex-colored line segments, rebuilt each frame)
-var edgeGeo = new THREE.BufferGeometry();
-var edgePos = new Float32Array(edges.length * 6);
-var edgeCol = new Float32Array(edges.length * 6);
-var cExt = new THREE.Color(0x22c55e);
-var cAmb = new THREE.Color(0xf59e0b);
-edges.forEach(function (e, i) {
-  var c = e.c === "AMBIGUOUS" ? cAmb : cExt;
-  edgeCol.set([c.r, c.g, c.b, c.r, c.g, c.b], i * 6);
+// edges grouped by kind so they can be filtered (links / related / hubs)
+var edgeGroups = { links: [], related: [], hubs: [] };
+edges.forEach(function (e) {
+  var g = e.k === "related" ? "related" : e.k === "space" ? "hubs" : "links";
+  edgeGroups[g].push(e);
 });
-edgeGeo.setAttribute("position", new THREE.BufferAttribute(edgePos, 3));
-edgeGeo.setAttribute("color", new THREE.BufferAttribute(edgeCol, 3));
-var edgeLines = new THREE.LineSegments(edgeGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.55 }));
-scene.add(edgeLines);
+function makeEdgeGroup(list, color, opacity) {
+  var geo = new THREE.BufferGeometry();
+  var arr = new Float32Array(list.length * 6);
+  var colArr = new Float32Array(list.length * 6);
+  var c = new THREE.Color(color);
+  list.forEach(function (e, i) { colArr.set([c.r, c.g, c.b, c.r, c.g, c.b], i * 6); });
+  geo.setAttribute("position", new THREE.BufferAttribute(arr, 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(colArr, 3));
+  var lines = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: opacity }));
+  lines.frustumCulled = false;
+  scene.add(lines);
+  return { lines: lines, pos: arr, list: list };
+}
+var groupLines = {
+  links: makeEdgeGroup(edgeGroups.links, 0x22c55e, 0.65),
+  related: makeEdgeGroup(edgeGroups.related, 0xf59e0b, 0.4),
+  hubs: makeEdgeGroup(edgeGroups.hubs, 0x64748b, 0.35),
+};
 var hlGeo = new THREE.BufferGeometry();
 var hlPos = new Float32Array(edges.length * 6);
 hlGeo.setAttribute("position", new THREE.BufferAttribute(hlPos, 3));
@@ -828,10 +863,15 @@ hlLines.frustumCulled = false;
 scene.add(hlLines);
 
 // nodes
+function colorForNode(n) { return n.color != null ? n.color : (KIND_COLORS[n.kind] || 0xe5e7eb); }
+function sizeFor(n) {
+  var d = n.degree || 0;
+  return d >= 20 ? 1.9 : d >= 10 ? 1.5 : d >= 5 ? 1.15 : d >= 2 ? 0.85 : 0.55;
+}
 var sphereGeo = new THREE.SphereGeometry(1, 20, 14);
 var meshes = nodes.map(function (n, i) {
-  var size = 0.55 + Math.sqrt(n.degree || 0) * 0.34;
-  var mesh = new THREE.Mesh(sphereGeo, new THREE.MeshStandardMaterial({ color: colorFor(n.kind), roughness: 0.35, metalness: 0.1 }));
+  var size = sizeFor(n);
+  var mesh = new THREE.Mesh(sphereGeo, new THREE.MeshStandardMaterial({ color: colorForNode(n), roughness: 0.35, metalness: 0.1 }));
   mesh.scale.setScalar(size);
   mesh.position.copy(pos[i]);
   mesh.userData.index = i;
@@ -949,6 +989,21 @@ document.getElementById("reset").addEventListener("click", function () {
 document.getElementById("labels").addEventListener("click", function () { labelGroup.visible = !labelGroup.visible; });
 if (DATA.centerId && byId[DATA.centerId] !== undefined) select(byId[DATA.centerId]);
 
+if (DATA.meta && Array.isArray(DATA.meta.spaces) && DATA.meta.spaces.length) {
+  var legend = document.getElementById("legend");
+  legend.innerHTML = DATA.meta.spaces.map(function (s) {
+    var hex = "#" + (s.color >>> 0).toString(16).padStart(6, "0");
+    return '<span class="dot" style="background:' + hex + '"></span>' + s.name + " (" + s.count + ") ";
+  }).join("<br>");
+}
+document.querySelectorAll("[data-edgefilter]").forEach(function (btn) {
+  btn.addEventListener("click", function () {
+    var mode = btn.dataset.edgefilter;
+    groupLines.links.visible = mode === "all" || mode === "links";
+    groupLines.related.visible = mode === "all" || mode === "related";
+    groupLines.hubs.visible = mode === "all" || mode === "hubs";
+  });
+});
 addEventListener("resize", function () {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
@@ -985,19 +1040,24 @@ function syncMeshes() {
   for (var i = 0; i < nodes.length; i++) {
     meshes[i].position.copy(pos[i]);
     var s = meshes[i].scale.x;
-    var target = (0.55 + Math.sqrt(nodes[i].degree || 0) * 0.34) * (i === selected || i === hovered ? 1.5 : 1);
+    var target = sizeFor(nodes[i]) * (i === selected || i === hovered ? 1.5 : 1);
     meshes[i].scale.setScalar(s + (target - s) * 0.2);
     if (labels[i]) labels[i].position.copy(pos[i]).y += meshes[i].scale.x + 1.6;
   }
-  edges.forEach(function (e, k) {
-    edgePos.set([pos[e.s].x, pos[e.s].y, pos[e.s].z, pos[e.t].x, pos[e.t].y, pos[e.t].z], k * 6);
+  Object.keys(groupLines).forEach(function (gk) {
+    var g = groupLines[gk];
+    g.list.forEach(function (e, k) {
+      g.pos.set([pos[e.s].x, pos[e.s].y, pos[e.s].z, pos[e.t].x, pos[e.t].y, pos[e.t].z], k * 6);
+    });
+    g.lines.geometry.attributes.position.needsUpdate = true;
+  });
+  edges.forEach(function (e) {
     if (selected >= 0 && (e.s === selected || e.t === selected)) {
       hlPos.set([pos[e.s].x, pos[e.s].y, pos[e.s].z, pos[e.t].x, pos[e.t].y, pos[e.t].z], hlCount * 6);
       hlCount++;
     }
   });
   hlGeo.setDrawRange(0, hlCount * 2);
-  edgeGeo.attributes.position.needsUpdate = true;
   hlGeo.attributes.position.needsUpdate = true;
 }
 function animate() {

@@ -126,7 +126,7 @@ export function buildDiffReadResult(previousText, currentText) {
  * minify JSON when the whole output parses as JSON; otherwise collapse runs
  * of >=3 identical consecutive lines and cap very long outputs head+tail.
  */
-export function compactGenericOutput(text) {
+export function compactGenericOutput(text, options = {}) {
   if (typeof text !== "string" || text.length === 0) {
     return { changed: false, text, originalChars: 0, savedChars: 0 };
   }
@@ -164,11 +164,12 @@ export function compactGenericOutput(text) {
   }
   flush();
   let out = collapsed.join("\n");
-  const MAX_LINES = 400;
+  const MAX_LINES = Math.max(60, Math.floor(options.maxLines ?? 400) || 400);
   const outLines = out.split("\n");
   if (outLines.length > MAX_LINES) {
-    const head = outLines.slice(0, 300);
-    const tail = outLines.slice(-80);
+    const headCount = Math.floor(MAX_LINES * 0.75);
+    const head = outLines.slice(0, headCount);
+    const tail = outLines.slice(-(MAX_LINES - headCount));
     out = [...head, `[... token-saver: ${outLines.length - head.length - tail.length} middle lines omitted; re-run narrower for full output ...]`, ...tail].join("\n");
   }
   if (out.length >= originalChars) return { changed: false, text, originalChars, savedChars: 0 };
